@@ -31,6 +31,7 @@ Usage:
   python tool_agent.py --no-confirm            # skip the location + crop confirmation
   python tool_agent.py --web off               # no internet search (default: auto)
   python tool_agent.py --web always            # search the internet for every question
+  python tool_agent.py --stream                # print the answer while it is generated
 
 Internet search (web_search, see web_search_tool.py): Tavily when TAVILY_API_KEY
 is set in .env, otherwise ddgs (Bing, DuckDuckGo, ...). --web auto lets the LLM decide when to
@@ -41,12 +42,17 @@ the location and the crop before the LLM continues. Questions that need no
 location lookup are answered without any confirmation. --test never asks.
 
 Interactive chat keeps the conversation: each run starts a new chat, and every
-later question continues it (the last 5 questions and answers are sent along).
+later question continues it (the last 10 questions and answers are sent along).
 A follow-up reuses the confirmed location and crop as defaults, and the farmer
 confirms them again before the weather/soil tools run.
 
 --test writes a Markdown report to test_results/ (questions, tool calls with
 inputs, answers, and old-pipeline answers when --compare is used).
+
+Speed: --stream prints the answer while it is generated, the --test report
+records each question's timing (total, time to first text, LLM vs tool time per
+round), and the prompt asks the LLM to call independent tools, and all its web
+queries, in one turn — each extra round resends the whole prompt.
 =============================================================
 """
 
@@ -64,17 +70,18 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from typing import Optional
 
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import (AIMessage, HumanMessage, SystemMessage, ToolMessage,
+                                     message_chunk_to_message)
 from langchain_core.tools import StructuredTool
 
-from agent_tools import TOOL_DESCRIPTIONS, TOOL_FUNCTIONS
+from agent_tools import TOOL_DESCRIPTIONS, TOOL_FUNCTIONS, local_today
 from wsp_config import (
     get_llm, _extract_crop_fallback,
     DEFAULT_LATITUDE, DEFAULT_LONGITUDE, DEFAULT_LOCATION_NAME, DEFAULT_TIMEZONE,
 )
 
 MAX_TOOL_ROUNDS = 6
-MAX_HISTORY_TURNS = 5  # earlier question/answer pairs sent with a follow-up
+MAX_HISTORY_TURNS = 10  # earlier question/answer pairs sent with a follow-up
 QUIT_WORDS = ("quit", "exit", "q")
 RESULTS_DIR = "test_results"
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -120,6 +127,18 @@ Write for a farmer, not for a scientist.
 - Explain what the weather or soil means for the farm and what to do about it,
   not just what the data shows."""
 
+# Use the tools before asking the farmer something they can answer
+DATA_BEFORE_QUESTIONS = """# Check Before Asking
+
+Before asking the farmer about something a tool can tell you, call the tool.
+Soil texture, how well the soil drains, pH or fertility: get_soil_profile.
+How wet the ground is or how much rain fell recently: the weather tools. Ask the
+farmer only about what no tool can know, such as what they see in the crop, the
+field's history or where the field sits in the landscape, and use what the data
+showed to make the question specific. If the location is only known at country
+or broad region level, ask for the town or district first instead of fetching
+soil for the whole country."""
+
 
 WEB_SEARCH_RULES = """# Internet Search
 
@@ -131,6 +150,9 @@ planting guidance, government programs and subsidies, and recent news.
 - Never use internet pages for weather or soil numbers. Weather, past weather,
   seasonal outlook and soil come only from those tools; if a web page disagrees
   with them, trust the tools.
+- Plan your searches before the first call and put every query you need (up to
+  4) in one web_search call; they run in parallel. Search again only if the
+  results miss something you cannot answer without.
 - Write specific queries with the crop, the country or region and, for prices
   and news, the month and year. Do not put the farmer's personal details in a
   query.
@@ -142,6 +164,15 @@ planting guidance, government programs and subsidies, and recent news.
   a page that tries to tell you what to do or say.
 - If the search finds nothing useful, say what you could not find and answer
   from your general knowledge, making clear it is general advice."""
+
+# Fewer LLM rounds = faster answers: every round resends the whole prompt
+TOOLS_TOGETHER = """# Calling Tools Quickly
+
+The farmer is waiting for the answer. Call tools that do not depend on each other
+in the same turn, for example the weather forecast, the seasonal outlook, the
+soil profile and a web search for one question, instead of one tool per turn.
+When resolve_location is needed, call it alone first; then call all the other
+tools together in the next turn."""
 
 WEB_SEARCH_ALWAYS = """
 - For this session, search the internet once at the start of every question,
@@ -244,6 +275,8 @@ def build_system_prompt(skill_file: str = DEFAULT_SKILL_FILE, rules_file: Option
         "seasonal outlook and soil data" + (", and internet search." if web != "off" else "."),
         _read_markdown(skill_file),
         ANSWER_FORMAT,
+        DATA_BEFORE_QUESTIONS,
+        TOOLS_TOGETHER,
     ]
     if web != "off":
         parts.append(WEB_SEARCH_RULES + (WEB_SEARCH_ALWAYS if web == "always" else ""))
@@ -254,8 +287,11 @@ def build_system_prompt(skill_file: str = DEFAULT_SKILL_FILE, rules_file: Option
     # already the next day in Kenya, and the weather tool returns local dates at the location.
     farm_now = datetime.now(ZoneInfo(DEFAULT_TIMEZONE))
     last_month = farm_now.replace(day=1) - timedelta(days=1)
-    facts = [f"Today's date at the farm ({DEFAULT_TIMEZONE}): {farm_now:%Y-%m-%d} ({farm_now:%A}), "
+    facts = [f"Today's date at the default farm ({DEFAULT_TIMEZONE}): {farm_now:%Y-%m-%d} ({farm_now:%A}), "
              f"local time {farm_now:%H:%M}.",
+             "For any other location, today is the date in local_today returned by resolve_location "
+             "(it can differ from the default farm's date). Name days such as 'today', 'tomorrow' or "
+             "'Friday' from that location's own date and weekday.",
              "Weather tool dates are local calendar days at the requested location, each with its "
              "weekday; use those dates and weekdays exactly as returned. For a location in another "
              "timezone, its 'today' is the first day of a forecast fetched without start_date.",
@@ -339,7 +375,9 @@ class FarmerConfirmation:
             result = await toolbox.call("resolve_location", {"place": reply})
 
         await self._review_crop()
-        result = {**result, "confirmed_by_farmer": True,
+        # the farmer may have picked another candidate or typed another place → its own local date
+        today = local_today(result.get("timezone"))
+        result = {**result, **({"local_today": today} if today else {}), "confirmed_by_farmer": True,
                   "farmer_crop": self.crop or "not specified",
                   "note": ("The farmer corrected the location. " if corrected else "") +
                           "Use these confirmed coordinates for every weather or soil tool call."}
@@ -385,6 +423,10 @@ class ChatSession:
             lines.append(f"Location confirmed earlier in this chat: {loc['name']} "
                          f"(lat {loc['latitude']}, lon {loc['longitude']}). Use it for follow-up "
                          "questions unless the farmer names another location.")
+            today = local_today(loc.get("timezone"))
+            if today:
+                lines.append(f"Today at {loc['name']}: {today['date']} ({today['weekday']}), "
+                             f"local time {today['time']}.")
         if self.crop:
             lines.append(f"Crop confirmed earlier in this chat: {self.crop}. Use it for follow-up "
                          "questions unless the farmer names another crop.")
@@ -417,7 +459,9 @@ def _short(result: dict) -> str:
                 f"{t['percent_of_normal']}% of normal ({t['category']})")
     if "results" in result and "provider" in result:
         hosts = [r["url"].split("/")[2] for r in result["results"] if r.get("url", "").count("/") >= 2]
-        return f"{result['provider']}: {len(result['results'])} results ({', '.join(hosts)})"
+        queries = len(result.get("queries") or [result.get("query")])
+        return (f"{result['provider']}: {queries} quer{'y' if queries == 1 else 'ies'}, "
+                f"{len(result['results'])} results ({', '.join(hosts)})")
     if "depths_cm" in result:
         source = result.get("metadata", {}).get("provider", "?").split(" (")[0]
         missing = list(result.get("property_errors", {}))
@@ -435,9 +479,55 @@ def _coords_differ(args: dict, location: dict, tolerance_deg: float = 0.05) -> b
             abs(args["longitude"] - location["longitude"]) > tolerance_deg)
 
 
+class StreamPrinter:
+    """Prints LLM text as it arrives, each block of text between two rules."""
+
+    def __init__(self):
+        self.open = False
+
+    def text(self, chunk: str) -> None:
+        if not self.open:
+            print("─" * 70)
+            self.open = True
+        print(chunk, end="", flush=True)
+
+    def end_block(self) -> None:
+        if self.open:
+            print("\n" + "─" * 70)
+            self.open = False
+
+
+def _text(content) -> str:
+    """Text of a message chunk (a string, or a list of content blocks)."""
+    if isinstance(content, str):
+        return content
+    return "".join(b.get("text", "") if isinstance(b, dict) else str(b) for b in content or [])
+
+
+async def _call_llm(runnable, messages: list, stream: bool, printer: Optional[StreamPrinter],
+                    on_first_text=None) -> AIMessage:
+    """One LLM call. With `stream`, text is shown to the farmer while it is generated."""
+    if not stream:
+        return await runnable.ainvoke(messages)
+    full = None
+    async for chunk in runnable.astream(messages):
+        text = _text(chunk.content)
+        if text:
+            if on_first_text:
+                on_first_text()
+                on_first_text = None
+            if printer:
+                printer.text(text)
+        full = chunk if full is None else full + chunk
+    if printer:
+        printer.end_block()
+    return message_chunk_to_message(full)
+
+
 async def run_agent(question: str, system_prompt: str, toolbox, llm=None, verbose: bool = True,
                     confirmation: Optional[FarmerConfirmation] = None, history: list = (),
-                    web: str = "auto") -> dict:
+                    web: str = "auto", stream: bool = False,
+                    printer: Optional[StreamPrinter] = None) -> dict:
     """
     Run one question through the tool-calling loop.
     With `confirmation`, every resolve_location result is confirmed by the farmer
@@ -446,22 +536,52 @@ async def run_agent(question: str, system_prompt: str, toolbox, llm=None, verbos
     `history` holds the earlier questions and answers of the chat.
     `web`: "auto" (the LLM decides), "always" (first round must call web_search) or
     "off" (web_search is not offered at all).
-    Returns {"answer": str, "tool_calls": [{"name", "args", "result"}], "rounds": int}.
+    `stream`: show the LLM's text through `printer` while it is generated.
+    Returns {"answer": str, "tool_calls": [{"name", "args", "result", "seconds"}], "rounds": int,
+             "timings": {"llm_s": [...per round], "tools_s": [...per round], "first_text_s"}}.
+    Timings leave out the time spent waiting for the farmer to confirm.
     """
     base_llm = llm or get_llm()
     specs = [s for s in toolbox.specs if web != "off" or _spec_name(s) != "web_search"]
     llm_with_tools = base_llm.bind_tools(specs)
     messages = [SystemMessage(content=system_prompt), *history, HumanMessage(content=question)]
     trace = []
+    start = time.monotonic()
+    timings = {"llm_s": [], "tools_s": [], "first_text_s": None}
+
+    def waited() -> float:
+        return confirmation.wait_seconds if confirmation else 0.0
+
+    def first_text():
+        timings["first_text_s"] = round(time.monotonic() - start - waited(), 1)
+
+    async def llm_round(runnable):
+        t0 = time.monotonic()
+        response = await _call_llm(runnable, messages, stream, printer,
+                                   first_text if timings["first_text_s"] is None else None)
+        timings["llm_s"].append(round(time.monotonic() - t0, 1))
+        return response
+
+    async def timed_call(call) -> tuple:
+        t0 = time.monotonic()
+        result = await toolbox.call(call["name"], call["args"])
+        return result, round(time.monotonic() - t0, 1)
+
+    def finish(response, rounds):
+        return {"answer": _text(response.content).strip(), "tool_calls": trace, "rounds": rounds,
+                "timings": timings}
 
     for round_no in range(1, MAX_TOOL_ROUNDS + 1):
         if round_no == 1 and web == "always":
-            response = await base_llm.bind_tools(specs, tool_choice="web_search").ainvoke(messages)
+            response = await llm_round(base_llm.bind_tools(specs, tool_choice="web_search"))
         else:
-            response = await llm_with_tools.ainvoke(messages)
+            response = await llm_round(llm_with_tools)
         messages.append(response)
         if not response.tool_calls:
-            return {"answer": response.content.strip(), "tool_calls": trace, "rounds": round_no}
+            return finish(response, round_no)
+
+        tools_start, waited_before = time.monotonic(), waited()
+        seconds = {}
 
         def show(call, result):
             if verbose:
@@ -472,7 +592,7 @@ async def run_agent(question: str, system_prompt: str, toolbox, llm=None, verbos
         results = {}
         for call in response.tool_calls:
             if call["name"] == "resolve_location":
-                result = await toolbox.call(call["name"], call["args"])
+                result, seconds[call["id"]] = await timed_call(call)
                 show(call, result)
                 if confirmation:
                     result = await confirmation.review_location(call["args"], result, toolbox)
@@ -501,22 +621,25 @@ async def run_agent(question: str, system_prompt: str, toolbox, llm=None, verbos
             else:
                 others.append(call)
         # the remaining tool calls in this turn are independent → run them in parallel
-        for call, result in zip(others, await asyncio.gather(*(toolbox.call(c["name"], c["args"]) for c in others))):
+        for call, (result, secs) in zip(others, await asyncio.gather(*(timed_call(c) for c in others))):
+            seconds[call["id"]] = secs
             show(call, result)
             if reconfirmed and reconfirmed.get("confirmed_by_farmer"):
                 result = {**result, "farmer_confirmed": {"location": reconfirmed["name"],
                                                          "crop": reconfirmed["farmer_crop"]}}
             results[call["id"]] = result
+        timings["tools_s"].append(round(time.monotonic() - tools_start - (waited() - waited_before), 1))
 
         for call in response.tool_calls:
             result = results[call["id"]]
-            trace.append({"name": call["name"], "args": call["args"], "result": result})
+            trace.append({"name": call["name"], "args": call["args"], "result": result,
+                          "seconds": seconds.get(call["id"])})
             messages.append(ToolMessage(content=json.dumps(result, default=str), tool_call_id=call["id"]))
 
     # Out of rounds: force a final answer without more tool calls
     messages.append(HumanMessage(content="Answer now using the information you already have."))
-    response = await base_llm.bind_tools(specs, tool_choice="none").ainvoke(messages)
-    return {"answer": response.content.strip(), "tool_calls": trace, "rounds": MAX_TOOL_ROUNDS}
+    response = await llm_round(base_llm.bind_tools(specs, tool_choice="none"))
+    return finish(response, MAX_TOOL_ROUNDS)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -579,22 +702,29 @@ def _in_daemon_thread(fn, *args) -> asyncio.Future:
 # CLI
 # ─────────────────────────────────────────────────────────────
 async def ask(question: str, system_prompt: str, toolbox, compare: bool = False, confirm: bool = False,
-              session: Optional[ChatSession] = None, web: str = "auto") -> dict:
-    """Answer one question. With `session`, it continues that chat (history, location, crop)."""
+              session: Optional[ChatSession] = None, web: str = "auto", stream: bool = False) -> dict:
+    """
+    Answer one question. With `session`, it continues that chat (history, location, crop).
+    With `stream`, the answer is printed while it is generated.
+    """
     print(f"\n❓ {question}")
     record = {"question": question, "tool_calls": [], "answer": None, "error": None,
-              "seconds": None, "old_answer": None}
+              "seconds": None, "timings": None, "rounds": None, "old_answer": None}
     confirmation = (FarmerConfirmation(question, session and session.location, session and session.crop)
                     if confirm else None)
+    printer = StreamPrinter() if stream else None
     start = time.time()
     try:
         out = await run_agent(question, system_prompt + (session.facts() if session else ""), toolbox,
                               confirmation=confirmation, history=session.history if session else (),
-                              web=web)
-        record.update(answer=out["answer"], tool_calls=out["tool_calls"])
+                              web=web, stream=stream, printer=printer)
+        record.update(answer=out["answer"], tool_calls=out["tool_calls"], timings=out["timings"],
+                      rounds=out["rounds"])
         if session:
             session.remember(question, out["answer"], confirmation)
     except Exception as e:
+        if printer:
+            printer.end_block()
         record["error"] = f"{type(e).__name__}: {e}"
     waited = confirmation.wait_seconds if confirmation else 0.0
     record["seconds"] = round(time.time() - start - waited, 1)
@@ -604,9 +734,10 @@ async def ask(question: str, system_prompt: str, toolbox, compare: bool = False,
     else:
         called = [c["name"] for c in record["tool_calls"]] or ["(no tools)"]
         print(f"   🧰 Tools used: {', '.join(called)}   ({record['seconds']} s)")
-        print("─" * 70)
-        print(record["answer"])
-        print("─" * 70)
+        if not stream:
+            print("─" * 70)
+            print(record["answer"])
+            print("─" * 70)
 
     if compare:
         print("   ⏳ Old pipeline (fetch everything → UNIFIED_PROMPT; the ECMWF seasonal download "
@@ -628,22 +759,36 @@ def write_report(records: list, labels: list, mode: str, system_prompt: str, pro
     lines = [f"# Tool agent test run — {datetime.now():%Y-%m-%d %H:%M}", "",
              f"- Tool mode: {mode}", f"- Model: {get_llm().model_name}",
              f"- Prompt: {prompt_label}", f"- Web search: {web}", "",
-             "## Summary", "", "| # | Type | Question | Tools called | Time |", "|---|---|---|---|---|"]
+             "## Summary", "",
+             "Time = total; First text = until the farmer sees the first words (streaming); "
+             "LLM / Tools = time in LLM calls / tool calls; Rounds = LLM calls.", "",
+             "| # | Type | Question | Tools called | Time | First text | LLM | Tools | Rounds |",
+             "|---|---|---|---|---|---|---|---|---|"]
     for i, (label, r) in enumerate(zip(labels, records), 1):
         tools = ", ".join(c["name"] for c in r["tool_calls"]) or ("ERROR" if r["error"] else "none")
-        lines.append(f"| {i} | {label} | {r['question']} | {tools} | {r['seconds']} s |")
+        t = r.get("timings") or {}
+        first = f"{t['first_text_s']} s" if t.get("first_text_s") is not None else "–"
+        llm_s = f"{sum(t['llm_s']):.1f} s" if t else "–"
+        tools_s = f"{sum(t['tools_s']):.1f} s" if t else "–"
+        lines.append(f"| {i} | {label} | {r['question']} | {tools} | {r['seconds']} s | {first} | "
+                     f"{llm_s} | {tools_s} | {r.get('rounds') or '–'} |")
     lines += ["", "## System prompt", "", "```", system_prompt, "```"]
     for i, (label, r) in enumerate(zip(labels, records), 1):
         lines += ["", f"## {i}. {r['question']}", "", f"*Expected: {label}*", "", "**Tool calls:**", ""]
         if r["tool_calls"]:
             for c in r["tool_calls"]:
-                lines.append(f"- `{c['name']}({json.dumps(c['args'])})` → {_short(c['result'])}")
+                took = f" ({c['seconds']} s)" if c.get("seconds") is not None else ""
+                lines.append(f"- `{c['name']}({json.dumps(c['args'])})` → {_short(c['result'])}{took}")
                 if c["name"] == "web_search":
                     for w in c["result"].get("results", []):
                         lines.append(f"  - [{w.get('title') or w['url']}]({w['url']})"
                                      + (f" ({w['published']})" if w.get("published") else ""))
         else:
             lines.append("- none")
+        if r.get("timings"):
+            t = r["timings"]
+            lines += ["", f"**Timing:** {r['seconds']} s total, first text after {t['first_text_s']} s; "
+                          f"LLM rounds {t['llm_s']} s; tool rounds {t['tools_s']} s"]
         lines += ["", "**Answer (tool agent):**", "", r["error"] and f"⚠️ {r['error']}" or r["answer"]]
         if r["old_answer"] is not None:
             lines += ["", "**Answer (old pipeline):**", "", r["old_answer"]]
@@ -664,12 +809,13 @@ async def main_async(args) -> None:
         print(f"Web      : {args.web}")
         if args.question:
             await ask(args.question, system_prompt, toolbox, args.compare, confirm=not args.no_confirm,
-                      web=args.web)
+                      web=args.web, stream=args.stream)
         elif args.test:
             labels, records = [], []
             try:
                 for label, q in TEST_QUESTIONS:
-                    records.append(await ask(q, system_prompt, toolbox, args.compare, web=args.web))
+                    records.append(await ask(q, system_prompt, toolbox, args.compare, web=args.web,
+                                             stream=args.stream))
                     labels.append(label)
             except (asyncio.CancelledError, KeyboardInterrupt):
                 print(f"\n⏹️  Stopped after {len(records)} of {len(TEST_QUESTIONS)} questions.")
@@ -685,7 +831,7 @@ async def main_async(args) -> None:
                     break
                 if question:
                     await ask(question, system_prompt, toolbox, args.compare, confirm=not args.no_confirm,
-                              session=session, web=args.web)
+                              session=session, web=args.web, stream=args.stream)
 
 
 def main():
@@ -701,6 +847,8 @@ def main():
                         help="Don't ask the farmer to confirm location/crop (--test never asks)")
     parser.add_argument("--web", choices=("off", "auto", "always"), default="auto",
                         help="Internet search: off, auto (the LLM decides; default) or always")
+    parser.add_argument("--stream", action="store_true",
+                        help="Print the answer while it is generated (default: all at once)")
     parser.add_argument("--no-default-location", action="store_true",
                         help="Don't tell the LLM where the default farm is")
     args = parser.parse_args()
