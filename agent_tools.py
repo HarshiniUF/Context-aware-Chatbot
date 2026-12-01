@@ -15,7 +15,9 @@ All tools return a JSON-serializable dict and never raise on bad data
 =============================================================
 """
 
+from datetime import datetime
 from typing import Annotated, Any, List, Literal, Optional, get_args
+from zoneinfo import ZoneInfo
 
 from pydantic import Field
 
@@ -24,7 +26,7 @@ from location_resolver import resolve_location as _resolve_location
 from seasonal_forecast_tool import get_seasonal_forecast as _get_seasonal_forecast
 from soil_tool import get_soil_profile as _get_soil_profile
 from weather_forecast_tool import get_weather_forecast as _get_weather_forecast
-from web_search_tool import web_search as _web_search
+from web_search_tool import DEFAULT_MAX_RESULTS, MAX_QUERIES, web_search_many as _web_search_many
 
 WeatherVariable = Literal[
     "precipitation", "precipitation_probability", "precipitation_hours",
@@ -49,6 +51,15 @@ Latitude = Annotated[float, Field(ge=-90, le=90, description="Latitude in decima
 Longitude = Annotated[float, Field(ge=-180, le=180, description="Longitude in decimal degrees.")]
 
 
+def local_today(timezone: Optional[str]) -> Optional[dict]:
+    """Today's date, weekday and time at a location, so 'today'/'tomorrow' match the farm's calendar."""
+    try:
+        now = datetime.now(ZoneInfo(timezone))
+    except Exception:  # missing or unknown timezone name
+        return None
+    return {"date": f"{now:%Y-%m-%d}", "weekday": f"{now:%A}", "time": f"{now:%H:%M}", "timezone": timezone}
+
+
 # ─────────────────────────────────────────────────────────────
 # TOOLS
 # ─────────────────────────────────────────────────────────────
@@ -61,7 +72,10 @@ def resolve_location(
     longitude: Annotated[Optional[float], Field(
         ge=-180, le=180, description="Longitude, only if the farmer gave coordinates.")] = None,
 ) -> dict[str, Any]:
-    return _resolve_location(place, latitude, longitude)
+    result = _resolve_location(place, latitude, longitude)
+    if result.get("found") and local_today(result.get("timezone")):
+        result["local_today"] = local_today(result["timezone"])
+    return result
 
 
 def get_weather_forecast(
@@ -124,17 +138,21 @@ def get_soil_profile(
 
 
 def web_search(
-    query: Annotated[str, Field(
-        description="Search query in plain words, specific about crop, place and topic, e.g. "
-                    "'maize wholesale price Techiman Ghana November 2026'. Use general terms only: "
-                    "never include the farmer's name, phone number or other personal details.")],
-    max_results: Annotated[int, Field(ge=1, le=8, description="Number of web results (1-8).")] = 5,
+    queries: Annotated[List[str], Field(
+        min_length=1, max_length=MAX_QUERIES,
+        description=f"1-{MAX_QUERIES} search queries, run in parallel. Put every query the question "
+                    "needs in this one call (e.g. price + outlook, or two wordings of the same topic) "
+                    "instead of searching again later. Each query in plain words, specific about crop, "
+                    "place and topic, e.g. 'maize wholesale price Techiman Ghana November 2026'. Use "
+                    "general terms only: never include the farmer's name, phone number or other "
+                    "personal details.")],
+    max_results: Annotated[int, Field(ge=1, le=8, description="Web results per query (1-8).")] = DEFAULT_MAX_RESULTS,
     recency_days: Annotated[Optional[int], Field(
         ge=1, le=3650, description="Only return pages from roughly the last N days. Use it for "
                                    "prices, news and outbreaks (e.g. 30); leave empty for stable "
                                    "agronomy guidance.")] = None,
 ) -> dict[str, Any]:
-    return _web_search(query, max_results=max_results, recency_days=recency_days)
+    return _web_search_many(queries, max_results=max_results, recency_days=recency_days)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -144,7 +162,8 @@ TOOL_DESCRIPTIONS = {
     "resolve_location":
         "Convert a place name or farm coordinates into latitude, longitude, timezone and location "
         "precision (country / state / district / town / exact point). Reports when a name is "
-        "ambiguous and lists the candidate places.",
+        "ambiguous and lists the candidate places. local_today gives today's date and weekday at "
+        "that place.",
     "get_weather_forecast":
         "Daily weather forecast for a location from Open-Meteo: today and up to 16 days ahead. "
         "Variables include rain, rain probability, temperature, reference evapotranspiration (ET0), "
@@ -175,8 +194,8 @@ TOOL_DESCRIPTIONS = {
         "(property_errors). metadata.provider says which source answered. These are static soil "
         "properties; for current soil moisture use get_weather_forecast or get_historical_weather (soil_moisture_0_7cm).",
     "web_search":
-        "Search the internet and return the top pages (title, URL, publication date when known, "
-        "and page text). Use it for information the other tools do not have: crop and input "
+        "Search the internet with one or more queries at once and return the top pages (query, "
+        "title, URL, publication date when known, and page text). Use it for information the other tools do not have: crop and input "
         "prices, pest and disease outbreaks, recommended varieties, local fertilizer and planting "
         "guidance from extension services, government programs and subsidies, and recent news "
         "(floods, shortages, policy). Do NOT use it for weather or soil values; the weather, "
