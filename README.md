@@ -7,7 +7,33 @@ specific recommendations, not a data report.
 
 ---
 
-## 1. Two Chatbots in This Repo
+## 1. Chatbots in This Repo
+
+### `tool_agent.py` — Tool-calling agent (Docker default)
+The LLM decides which tools to call for each question: location lookup, daily weather
+forecast, past weather, seasonal outlook, soil and internet search (all defined in
+`agent_tools.py`, also served over MCP by `mcp_server.py`). The farmer confirms the
+location and crop before weather/soil tools run.
+
+```bash
+python tool_agent.py                     # interactive chat
+python tool_agent.py -q "Should I spray my maize tomorrow?"
+python tool_agent.py --test              # test question set → report in test_results/
+python tool_agent.py --mcp               # call the tools through the MCP server
+python tool_agent.py --web off           # no internet search (default: auto)
+python tool_agent.py --web always        # search the internet for every question
+python tool_agent.py --stream            # print the answer while it is generated
+```
+
+The `--test` report records each question's timing: total time, time until the first
+words appear (with `--stream`), and LLM vs tool time per round.
+
+Internet search (`web_search_tool.py`) is used for facts the other tools don't have:
+prices, pest and disease outbreaks, varieties, subsidies and local guidance, and news.
+It never supplies weather or soil numbers. It uses Tavily when `TAVILY_API_KEY` is set,
+otherwise the free `ddgs` metasearch (less reliable; often returns nothing for long queries).
+One `web_search` call takes up to 4 queries and runs them in parallel; results are cached
+in memory (1 h for recent prices/news, 24 h otherwise) and trimmed to keep prompts short.
 
 ### `wsp_unified_forecast.py` — Main chatbot (run this)
 Full GATE-context pipeline: farmer profile + soil (iSDAsoil) + daily forecast (Open-Meteo)
@@ -75,7 +101,9 @@ Crop and date are both extracted via LLM (`extract_crop_and_date_json()` in
 | Daily forecast | Open-Meteo (free, ~1km, 1–16 days) | Rain timing, peak/total rainfall | `wsp1_openmeteo.py` |
 | Seasonal forecast | ECMWF SEAS5 via Copernicus CDS | Tercile probabilities, monthly rainfall category | inline in `wsp_unified_forecast.py` (`fetch_seasonal_forecast`) |
 | Soil | iSDAsoil API (Africa, 30m resolution) | Organic carbon, N, pH, texture, risk flags | `wsp_soil_isda.py`, `wsp_soil_integration.py` |
+| Soil (agent tool, global) | iSDAsoil in Africa; eGHR global DSSAT profiles (ISRIC SoilGrids + HC27, ~10 km) elsewhere or when iSDAsoil has no data | Texture, sand/silt/clay, pH, CEC, bulk density, wilting point / field capacity / available water (eGHR); + nutrients, bedrock, slope, FCC (iSDAsoil only) | `soil_tool.py` |
 | Farmer profile | User input / hardcoded defaults | Crop, scale, region | `wsp_unified_forecast.py` |
+| Internet search (agent tool) | Tavily (needs key); `ddgs` (Bing/DuckDuckGo, no key) as fallback | Prices, pests and diseases, varieties, programs and subsidies, local guidance, news | `web_search_tool.py` |
 
 **Note:** `DAILY_FORECAST_WSP` and `SEASONAL_FORECAST_WSP` in `wsp_config.py` also list
 `chirps`, `noaacpc`, `iri` as options — these prototype modules live in `other_wsp/`, not
@@ -113,9 +141,33 @@ CLIENT_SECRET=your-client-secret
 ISDASOIL_USERNAME=your-isda-username     # for soil data
 ISDASOIL_PASSWORD=your-isda-password
 CDS_API_KEY=your-cds-api-key             # for ECMWF SEAS5 seasonal forecast
+TAVILY_API_KEY=tvly-your-key             # internet search in tool_agent.py (https://tavily.com)
 ```
+`.env` is gitignored and excluded from the Docker image; Docker gets it at runtime with
+`--env-file .env`. Without `TAVILY_API_KEY` the agent still searches, through the free
+fallback.
 Optional: `USE_UTC_DATES=true` to anchor "today" to UTC instead of local system time
 (see `get_today_datetime()` in `wsp_config.py`).
+
+### Global soil data (eGHR fallback for `soil_tool.py`)
+Outside Africa, or where iSDAsoil returns no data, `get_soil_profile` reads local eGHR
+files. They are ~4 GB and gitignored, so copy them into the project folder:
+```
+soil/GHR_cleaned_2.tif   ← lat/lon → grid-cell id (global, 5 arc-min)
+soil/GHR.db              ← SQLite profile_map(id, profile): grid-cell id → profile id
+eGHR/<CC>.SOL            ← DSSAT soil profiles, one file per country code (FR.SOL, US.SOL, …)
+```
+To keep them elsewhere, set `GHR_SOIL_DIR=/path/containing/soil_and_eGHR` in `.env`.
+Needs `rasterio` (in `requirements.txt`).
+
+Known limits:
+- `.SOL` files for CA, KZ, MM, TM, UZ, TJ, GE, IL, DZ, TD, ZW are not in the current copy;
+  points there return "no GHR profile file for this country".
+- In eGHR, organic carbon and nitrogen are generic HC27 class values (3–13 distinct values
+  per country), not site-specific; texture, pH, CEC, bulk density and water limits vary by
+  location. Stone content is missing. The tool output says so in `metadata.notes`.
+- Resolution is ~10 km: a regional typical soil, not field-level. Values are
+  thickness-weighted averages of the profile layers over 0-20 / 20-50 cm.
 
 ### Switching providers
 ```python
@@ -136,6 +188,13 @@ wsp1_openmeteo.py          ← daily forecast provider (Open-Meteo)
 wsp3_ecmwf.py              ← ECMWF open-data + CDS seasonal fetchers
 wsp_soil_isda.py           ← iSDAsoil API client, texture classification, risk interpretation
 wsp_soil_integration.py    ← formats soil data into prompt-ready variables
+tool_agent.py              ← tool-calling agent (the LLM picks the tools; --web, --mcp, --test)
+agent_tools.py             ← the 6 agent tools: names, input schemas, descriptions
+mcp_server.py              ← serves the agent tools over MCP (stdio)
+soil_tool.py               ← get_soil_profile agent tool: iSDAsoil, eGHR global fallback
+web_search_tool.py         ← web_search agent tool: Tavily, ddgs fallback
+seasonal_forecast_tool.py  ← get_seasonal_forecast agent tool: ECMWF SEAS5, 90 s download limit
+soil/, eGHR/               ← local eGHR soil data (gitignored, see Setup)
 other_wsp/                 ← parked prototypes (CHIRPS, NOAA CPC, IRI) — not wired into root
 requirements.txt           ← dependencies (see file for per-provider install notes)
 DOCS_DATE_POLICY.md        ← date-anchoring and provider-fetch logic

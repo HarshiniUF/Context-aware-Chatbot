@@ -1,6 +1,6 @@
 """
 =============================================================
-AGENT TOOLS — single definition of the 5 tools the LLM can call
+AGENT TOOLS — single definition of the 6 tools the LLM can call
 =============================================================
 
 Each tool is a plain function whose signature (types + Field descriptions)
@@ -15,15 +15,18 @@ All tools return a JSON-serializable dict and never raise on bad data
 =============================================================
 """
 
-from typing import Annotated, Any, List, Literal, Optional
+from datetime import datetime
+from typing import Annotated, Any, List, Literal, Optional, get_args
+from zoneinfo import ZoneInfo
 
 from pydantic import Field
 
 from historical_weather_tool import get_historical_weather as _get_historical_weather
 from location_resolver import resolve_location as _resolve_location
-from seasonal_tool import get_seasonal_forecast as _get_seasonal_forecast
+from seasonal_forecast_tool import get_seasonal_forecast as _get_seasonal_forecast
 from soil_tool import get_soil_profile as _get_soil_profile
-from weather_tool import get_weather_forecast as _get_weather_forecast
+from weather_forecast_tool import get_weather_forecast as _get_weather_forecast
+from web_search_tool import DEFAULT_MAX_RESULTS, MAX_QUERIES, web_search_many as _web_search_many
 
 WeatherVariable = Literal[
     "precipitation", "precipitation_probability", "precipitation_hours",
@@ -48,6 +51,15 @@ Latitude = Annotated[float, Field(ge=-90, le=90, description="Latitude in decima
 Longitude = Annotated[float, Field(ge=-180, le=180, description="Longitude in decimal degrees.")]
 
 
+def local_today(timezone: Optional[str]) -> Optional[dict]:
+    """Today's date, weekday and time at a location, so 'today'/'tomorrow' match the farm's calendar."""
+    try:
+        now = datetime.now(ZoneInfo(timezone))
+    except Exception:  # missing or unknown timezone name
+        return None
+    return {"date": f"{now:%Y-%m-%d}", "weekday": f"{now:%A}", "time": f"{now:%H:%M}", "timezone": timezone}
+
+
 # ─────────────────────────────────────────────────────────────
 # TOOLS
 # ─────────────────────────────────────────────────────────────
@@ -60,7 +72,10 @@ def resolve_location(
     longitude: Annotated[Optional[float], Field(
         ge=-180, le=180, description="Longitude, only if the farmer gave coordinates.")] = None,
 ) -> dict[str, Any]:
-    return _resolve_location(place, latitude, longitude)
+    result = _resolve_location(place, latitude, longitude)
+    if result.get("found") and local_today(result.get("timezone")):
+        result["local_today"] = local_today(result["timezone"])
+    return result
 
 
 def get_weather_forecast(
@@ -110,13 +125,34 @@ def get_soil_profile(
     longitude: Longitude,
     depths: Annotated[Optional[List[SoilDepth]], Field(
         description="Soil depths in cm. Only '0-20' and '20-50' exist. Default: ['0-20'].")] = None,
-    properties: Annotated[Optional[List[SoilProperty]], Field(
-        description="Soil properties to return. Default: texture, sand, silt, clay, "
-                    "organic_carbon, fertility_constraints.")] = None,
+    # Plain strings, not the SoilProperty Literal: one unsupported name (e.g. "drainage") must not
+    # fail schema validation for the whole call; soil_tool reports it in property_errors instead
+    properties: Annotated[Optional[List[str]], Field(
+        description="Soil properties to return, from: " + ", ".join(get_args(SoilProperty)) + ". "
+                    "Default: texture, sand, silt, clay, organic_carbon, fertility_constraints. "
+                    "Other names are not available and come back in property_errors.")] = None,
 ) -> dict[str, Any]:
     # The SoilGrids WRB soil-type lookup is slow (10-60 s) and often times out, so it is skipped here
     return _get_soil_profile(latitude, longitude, depths=depths, properties=properties,
                              include_soil_type=False)
+
+
+def web_search(
+    queries: Annotated[List[str], Field(
+        min_length=1, max_length=MAX_QUERIES,
+        description=f"1-{MAX_QUERIES} search queries, run in parallel. Put every query the question "
+                    "needs in this one call (e.g. price + outlook, or two wordings of the same topic) "
+                    "instead of searching again later. Each query in plain words, specific about crop, "
+                    "place and topic, e.g. 'maize wholesale price Techiman Ghana November 2026'. Use "
+                    "general terms only: never include the farmer's name, phone number or other "
+                    "personal details.")],
+    max_results: Annotated[int, Field(ge=1, le=8, description="Web results per query (1-8).")] = DEFAULT_MAX_RESULTS,
+    recency_days: Annotated[Optional[int], Field(
+        ge=1, le=3650, description="Only return pages from roughly the last N days. Use it for "
+                                   "prices, news and outbreaks (e.g. 30); leave empty for stable "
+                                   "agronomy guidance.")] = None,
+) -> dict[str, Any]:
+    return _web_search_many(queries, max_results=max_results, recency_days=recency_days)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -126,7 +162,8 @@ TOOL_DESCRIPTIONS = {
     "resolve_location":
         "Convert a place name or farm coordinates into latitude, longitude, timezone and location "
         "precision (country / state / district / town / exact point). Reports when a name is "
-        "ambiguous and lists the candidate places.",
+        "ambiguous and lists the candidate places. local_today gives today's date and weekday at "
+        "that place.",
     "get_weather_forecast":
         "Daily weather forecast for a location from Open-Meteo: today and up to 16 days ahead. "
         "Variables include rain, rain probability, temperature, reference evapotranspiration (ET0), "
@@ -146,11 +183,24 @@ TOOL_DESCRIPTIONS = {
         "rainfall, temperature anomaly, and a wetter/drier/near-normal category). Coarse 1° (~110 km) "
         "regional outlook. The first call after a new monthly forecast may take about a minute.",
     "get_soil_profile":
-        "Soil properties for a location in Africa from iSDAsoil (30 m resolution): texture, "
-        "sand/silt/clay, organic carbon, pH, nitrogen, extractable nutrients (P, K, Ca, Mg, S, Zn, "
-        "Fe, Al), CEC, bulk density, stoniness, bedrock depth, slope and fertility constraints, at "
-        "0-20 and/or 20-50 cm. Values come with 90% uncertainty ranges. These are static soil "
+        "Soil properties for any location, at 0-20 and/or 20-50 cm. The farmer's 'soil type' is the "
+        "texture class (e.g. sandy loam, clay). In Africa from iSDAsoil (30 m "
+        "resolution): texture, sand/silt/clay, organic carbon, pH, nitrogen, extractable nutrients (P, "
+        "K, Ca, Mg, S, Zn, Fe, Al), CEC, bulk density, stoniness, bedrock depth, slope and fertility "
+        "constraints, with 90% uncertainty ranges. Outside Africa (or where iSDAsoil has no data) it "
+        "falls back to GHR global soil profiles (~10 km): texture, sand/silt/clay, organic carbon, pH, "
+        "nitrogen, CEC, bulk density, plus wilting point, field capacity and available water; the "
+        "nutrients, bedrock depth, slope and fertility constraints are not available there "
+        "(property_errors). metadata.provider says which source answered. These are static soil "
         "properties; for current soil moisture use get_weather_forecast or get_historical_weather (soil_moisture_0_7cm).",
+    "web_search":
+        "Search the internet with one or more queries at once and return the top pages (query, "
+        "title, URL, publication date when known, and page text). Use it for information the other tools do not have: crop and input "
+        "prices, pest and disease outbreaks, recommended varieties, local fertilizer and planting "
+        "guidance from extension services, government programs and subsidies, and recent news "
+        "(floods, shortages, policy). Do NOT use it for weather or soil values; the weather, "
+        "seasonal and soil tools are the source for those. Not needed for greetings or questions "
+        "you can answer well from general agronomy knowledge.",
 }
 
 TOOL_FUNCTIONS = {
@@ -159,4 +209,5 @@ TOOL_FUNCTIONS = {
     "get_historical_weather": get_historical_weather,
     "get_seasonal_forecast": get_seasonal_forecast,
     "get_soil_profile": get_soil_profile,
+    "web_search": web_search,
 }
