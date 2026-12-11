@@ -42,6 +42,7 @@ class GateOrchestrator:
         llm_client: LLMClientAdapter,
         market_tool: MarketToolAdapter | None = None,
         max_elicitation_questions: int = 2,
+        history_turns: int = 3,
     ) -> None:
         self.store = store
         self.soil_tool = soil_tool
@@ -49,6 +50,7 @@ class GateOrchestrator:
         self.market_tool = market_tool
         self.llm_client = llm_client
         self.max_elicitation_questions = max_elicitation_questions
+        self.history_turns = history_turns
 
     def handle_turn(
         self,
@@ -60,6 +62,9 @@ class GateOrchestrator:
         lon: float,
         user_message: str,
     ) -> TurnResult:
+        # ADDED (bug 2 fix): recent turns for this farmer x field (isolated like the profiles)
+        conversation = self.store.recent_turns(farmer_id, field_id, limit=self.history_turns)
+
         # 1. Deterministic Pre-Flight Hydration (3-tier DB + Pass-1 Extraction + Soil/Weather Tools)
         decision_type, state, region, farmer, field = hydrate_turn(
             farmer_id=farmer_id,
@@ -73,6 +78,7 @@ class GateOrchestrator:
             weather_tool=self.weather_tool,
             llm_client=self.llm_client,
             market_tool=self.market_tool,
+            conversation=conversation,
         )
 
         # 2. Hard Gatekeeper (locks mode + caps questions to avoid fatigue)
@@ -99,6 +105,10 @@ class GateOrchestrator:
             "elicitation_questions": gate_decision.elicitation_questions,
             "boundary_directives": [d.model_dump() for d in directives],
             "gate_context": state.to_compact_context(),
+            # ADDED (bug 2 fix): so a follow-up answer is understood in context
+            "recent_conversation": [
+                {"farmer": t["user_message"], "assistant": t["reply"]} for t in conversation
+            ],
         }
         reply = self.llm_client.generate_advisory(
             system_prompt=system_prompt,
@@ -107,6 +117,14 @@ class GateOrchestrator:
 
         # 5. Closed-loop Sync: write updated facts back to Regional / Farmer / Field tiers
         self.store.sync_from_gate_state(state, region, farmer, field)
+        self.store.append_turn(
+            farmer_id=farmer_id,
+            field_id=field_id,
+            decision_type=decision_type,
+            mode=gate_decision.mode,
+            user_message=user_message,
+            reply=reply,
+        )
 
         return TurnResult(
             reply=reply,

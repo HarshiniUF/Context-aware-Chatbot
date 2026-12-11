@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import logging
+import re
+from datetime import datetime
+from typing import Any
+
 from gate.adapters import (
     LLMClientAdapter,
     MarketToolAdapter,
@@ -10,6 +15,8 @@ from gate.adapters import (
 )
 from gate.prompts import EXTRACTION_SYSTEM_PROMPT
 from gate.schema import (
+    ALLOWED_VALUES,
+    EXTRACTABLE_SLOTS,
     DecisionType,
     FarmerProfile,
     FieldProfile,
@@ -20,20 +27,82 @@ from gate.schema import (
 )
 from gate.store import FarmProfileStore
 
+logger = logging.getLogger(__name__)
+
+
+# CHANGED (bug fix): thresholds are now in °C GDD (base 10 °C, cap 30 °C), the unit the
+# WeatherAdapter computes. The original values (120/480/780/1150/1550) were °F GDD
+# (Corn Belt numbers), so °C input under-estimated the stage by ~1.8x. Values below are
+# Iowa State corn stages (Abendroth et al. 2011, PMR 1009) converted °F -> °C (÷1.8):
+#   VE 120°F→67, V6 475→264, V10 740→411, VT 1135→631, R2 1660→922, R6 2700→1500.
+# They describe a ~110-day hybrid; tropical and early/late hybrids shift them, so the
+# derived stage is an estimate the farmer can correct.
+MAIZE_STAGE_GDD_C: list[tuple[float, str]] = [
+    (67, "VE_emergence"),
+    (264, "V4_early_vegetative"),  # V1-V5
+    (411, "V6_to_V8_rapid_uptake"),  # V6-V9: rapid N uptake begins
+    (631, "V10_to_V14_late_vegetative"),  # V10-V14 (missing in the original table)
+    (922, "VT_R1_tasseling_silking"),  # VT-R1
+    (1500, "R2_R5_grain_fill"),  # R2-R5 (was labelled R3_R5)
+]
+
 
 def estimate_maize_stage_from_gdd(accumulated_gdd: float) -> str:
-    """Simple GDD-to-phenology estimator (base 10C) to avoid repeatedly asking crop stage."""
-    if accumulated_gdd < 120:
-        return "VE_emergence"
-    if accumulated_gdd < 480:
-        return "V4_early_vegetative"
-    if accumulated_gdd < 780:
-        return "V6_to_V8_rapid_uptake"
-    if accumulated_gdd < 1150:
-        return "VT_R1_tasseling_silking"
-    if accumulated_gdd < 1550:
-        return "R3_R5_grain_fill"
+    """GDD (°C, base 10) to maize stage, to avoid repeatedly asking the crop stage."""
+    for upper, stage in MAIZE_STAGE_GDD_C:
+        if accumulated_gdd < upper:
+            return stage
     return "R6_physiological_maturity"
+
+
+CROP_SYNONYMS = {"corn": "maize", "maize (corn)": "maize", "paddy": "rice"}
+
+
+def validate_extracted_fields(
+    fields: dict[str, Any], today: Any
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """ADDED (bug 4 fix): deterministic check of LLM-extracted facts, whatever LLM is used.
+
+    - only slots listed in ExtractedFacts may be set from chat (never soil or weather slots)
+    - enumerated slots must use an allowed value ("Organic" -> "organic" is accepted,
+      "Organic farming" is rejected), because boundary rules compare exact strings
+    - planting_date must be a real YYYY-MM-DD date, not in the future
+    Returns (accepted, rejected-with-reason).
+    """
+    accepted: dict[str, Any] = {}
+    rejected: dict[str, str] = {}
+    for name, value in (fields or {}).items():
+        if value is None:
+            continue
+        if name not in EXTRACTABLE_SLOTS:
+            rejected[name] = "not a slot the chat may set"
+            continue
+        if not isinstance(value, str) or not value.strip():
+            rejected[name] = f"not a non-empty string: {value!r}"
+            continue
+        text = value.strip()
+        if name in ALLOWED_VALUES:
+            slug = re.sub(r"[\s\-]+", "_", text.lower())
+            if slug not in ALLOWED_VALUES[name]:
+                rejected[name] = f"{text!r} not in {list(ALLOWED_VALUES[name])}"
+                continue
+            accepted[name] = slug
+        elif name == "planting_date":
+            try:
+                planted = datetime.strptime(text, "%Y-%m-%d").date()
+            except ValueError:
+                rejected[name] = f"{text!r} is not YYYY-MM-DD"
+                continue
+            if planted > today:
+                rejected[name] = f"{text} is in the future"
+                continue
+            accepted[name] = text
+        elif name == "crop_species":
+            crop = text.lower()
+            accepted[name] = CROP_SYNONYMS.get(crop, crop)
+        else:
+            accepted[name] = text
+    return accepted, rejected
 
 
 def hydrate_turn(
@@ -49,6 +118,7 @@ def hydrate_turn(
     weather_tool: WeatherToolAdapter,
     llm_client: LLMClientAdapter,
     market_tool: MarketToolAdapter | None = None,
+    conversation: list[dict[str, Any]] | None = None,
 ) -> tuple[DecisionType, GATEState, RegionalProfile, FarmerProfile, FieldProfile]:
     """Deterministically hydrate GATEState from 3-tier DB, chat extraction, and external tools."""
     now = utc_now()
@@ -66,13 +136,24 @@ def hydrate_turn(
     state = store.merge_to_gate_state(region, farmer, field)
 
     # 2. Pass 1: Classify decision type & passively extract newly stated user facts
-    extraction = llm_client.extract_turn(EXTRACTION_SYSTEM_PROMPT, user_message)
+    # CHANGED (bug 2 fix): the recent conversation is passed along, so a message that only
+    # answers the assistant's follow-up questions keeps the previous decision type.
+    extraction = llm_client.extract_turn(
+        EXTRACTION_SYSTEM_PROMPT, user_message, conversation=conversation or []
+    )
     if extraction.decision_horizon:
         state.decision_horizon = Slot.populated(
             extraction.decision_horizon, source="user_chat", ttl_days=7, updated_at=now
         )
 
-    for slot_name, val in extraction.extracted_fields.items():
+    previous_planting_date = state.planting_date.value if state.planting_date.is_fresh(now) else None
+
+    # CHANGED (bug 4 fix): only allowed slots and values are accepted from chat extraction
+    accepted, rejected = validate_extracted_fields(extraction.extracted_fields, today=now.date())
+    if rejected:
+        logger.warning("Dropped extracted facts that are not allowed: %s", rejected)
+
+    for slot_name, val in accepted.items():
         if val is not None and hasattr(state, slot_name):
             existing: Slot = getattr(state, slot_name)
             setattr(
@@ -104,8 +185,23 @@ def hydrate_turn(
             )
 
     # 4. Deterministic Seasonal Weather Tool Hydration (short TTL -> always fresh)
-    if not state.seasonal_outlook.is_fresh(now) or not state.short_term_rain_mm.is_fresh(now):
-        planting_val = state.planting_date.value if state.planting_date.is_fresh(now) else None
+    # CHANGED (bug fix): also re-fetch when a planting date is known but GDD is not, or the
+    # planting date changed this turn. Before, a planting date given after the first turn
+    # never produced GDD (rain/outlook were still fresh), so crop stage was never derived.
+    planting_val = state.planting_date.value if state.planting_date.is_fresh(now) else None
+    planting_changed = planting_val is not None and planting_val != previous_planting_date
+    if planting_changed:
+        # GDD counted from the old date, and a stage derived from it, are no longer valid
+        # (a stage the user stated is kept).
+        state.accumulated_gdd = Slot(ttl_days=state.accumulated_gdd.ttl_days)
+        if state.crop_growth_stage.source == "derived_gdd":
+            state.crop_growth_stage = Slot(ttl_days=state.crop_growth_stage.ttl_days)
+    if (
+        not state.seasonal_outlook.is_fresh(now)
+        or not state.short_term_rain_mm.is_fresh(now)
+        or (planting_val is not None and not state.accumulated_gdd.is_fresh(now))
+        or planting_changed
+    ):
         wx = weather_tool.get_seasonal_weather(lat=lat, lon=lon, planting_date=planting_val)
         state.seasonal_outlook = Slot.populated(
             wx.get("seasonal_summary"), source="weather_tool", ttl_days=7, updated_at=now

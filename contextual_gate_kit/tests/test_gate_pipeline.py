@@ -17,7 +17,7 @@ class TestContextualGatePipeline(unittest.TestCase):
         self.db_path = Path(self.tmpdir.name) / "test_farms.db"
         self.store = FarmProfileStore(self.db_path)
         self.soil_tool = MockSoilTool()
-        self.weather_tool = MockWeatherTool(next_7d_precip_mm=40.0, accumulated_gdd=620.0)
+        self.weather_tool = MockWeatherTool(next_7d_precip_mm=40.0, accumulated_gdd=350.0)  # CHANGED: °C GDD (was 620, a °F value)
         self.market_tool = MockMarketTool()
         self.engine = GateOrchestrator(
             store=self.store,

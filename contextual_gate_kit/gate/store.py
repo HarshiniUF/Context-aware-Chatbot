@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-from gate.schema import FarmerProfile, FieldProfile, GATEState, RegionalProfile, Slot
+from gate.schema import FarmerProfile, FieldProfile, GATEState, RegionalProfile, Slot, utc_now
 
 FARMER_LEVEL_SLOTS = {
     "decision_authority",
@@ -81,6 +81,25 @@ class FarmProfileStore:
         cur.execute(
             "CREATE INDEX IF NOT EXISTS idx_fields_farmer ON field_profiles(farmer_id)"
         )
+        # ADDED (bug 2 fix): recent turns per farmer x field, so extraction can tell a
+        # follow-up answer from a new question
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS conversation_turns (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                farmer_id TEXT NOT NULL,
+                field_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                decision_type TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                user_message TEXT NOT NULL,
+                reply TEXT NOT NULL
+            )
+            """
+        )
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_turns_scope ON conversation_turns(farmer_id, field_id, id)"
+        )
         self.conn.commit()
 
     def load_region(self, region_id: str) -> RegionalProfile:
@@ -146,6 +165,13 @@ class FarmProfileStore:
             lon=lon,
         )
 
+    def find_field(self, field_id: str) -> FieldProfile | None:
+        """ADDED: the stored field (with its saved coordinates), or None if new."""
+        row = self.conn.execute(
+            "SELECT payload_json FROM field_profiles WHERE field_id = ?", (field_id,)
+        ).fetchone()
+        return FieldProfile.model_validate_json(row[0]) if row else None
+
     def save_field(self, profile: FieldProfile) -> None:
         self.conn.execute(
             """
@@ -205,6 +231,44 @@ class FarmProfileStore:
         self.save_region(region)
         self.save_farmer(farmer)
         self.save_field(field)
+
+    # ------------------------------------------------------------------
+    # ADDED (bug 2 fix): conversation memory
+    # ------------------------------------------------------------------
+
+    def append_turn(
+        self,
+        *,
+        farmer_id: str,
+        field_id: str,
+        decision_type: str,
+        mode: str,
+        user_message: str,
+        reply: str,
+    ) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO conversation_turns
+                (farmer_id, field_id, created_at, decision_type, mode, user_message, reply)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (farmer_id, field_id, utc_now().isoformat(), decision_type, mode, user_message, reply),
+        )
+        self.conn.commit()
+
+    def recent_turns(self, farmer_id: str, field_id: str, limit: int = 3) -> list[dict[str, str]]:
+        """Last `limit` turns for this farmer x field, oldest first."""
+        rows = self.conn.execute(
+            """
+            SELECT created_at, decision_type, mode, user_message, reply
+            FROM conversation_turns
+            WHERE farmer_id = ? AND field_id = ?
+            ORDER BY id DESC LIMIT ?
+            """,
+            (farmer_id, field_id, limit),
+        ).fetchall()
+        keys = ("created_at", "decision_type", "mode", "user_message", "reply")
+        return [dict(zip(keys, row)) for row in reversed(rows)]
 
     def close(self) -> None:
         self.conn.close()

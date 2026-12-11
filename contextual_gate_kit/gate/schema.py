@@ -225,3 +225,76 @@ class BoundaryDirective(BaseModel):
     rule_id: str
     severity: Literal["block", "warn"]
     directive: str
+
+
+# ---------------------------------------------------------------------------
+# ADDED (bug 4 fix): fixed vocabularies for facts extracted from chat
+# ---------------------------------------------------------------------------
+# The boundary rules compare exact strings ("organic", "zero_cash_only", ...). Free-text
+# values like "Organic farming" or "no money" would silently skip those rules, so the
+# extraction schema only allows these values, and the hydrator drops anything else.
+
+
+class ExtractedFacts(BaseModel):
+    """Facts the farmer explicitly stated in this message; null when not stated."""
+
+    production_regime: Literal["conventional", "organic", "regenerative", "conservation_tillage"] | None = None
+    rotation_legacy: str | None = Field(default=None, description="Previous crop(s) on this field, plain words.")
+    crop_species: str | None = Field(
+        default=None, description="Crop in lowercase English, e.g. 'maize' (also for 'corn'), 'rice', 'cassava'."
+    )
+    planting_date: str | None = Field(
+        default=None,
+        description="YYYY-MM-DD. Convert relative dates ('3 weeks ago') using today's date given in the message.",
+    )
+    crop_growth_stage: str | None = Field(
+        default=None, description="Stage as stated, e.g. 'V6', 'knee-high', 'tasseling', 'flowering'."
+    )
+    decision_authority: Literal["autonomous", "joint_household", "landlord_required", "cooperative"] | None = None
+    cash_and_credit_access: Literal["liquid", "seasonal_credit", "constrained", "zero_cash_only"] | None = None
+    input_market_access: Literal["direct_local", "restricted_mobility", "via_coop_or_dealer"] | None = None
+    labor_and_time_budget: Literal["flexible", "peak_constrained", "high_drudgery_sensitive"] | None = None
+    equipment_access: Literal["owned_full", "custom_hire", "coop_shared", "broadcast_only", "manual_only"] | None = None
+    land_tenure: Literal["owned", "multi_year_lease", "annual_lease", "sharecrop"] | None = None
+    irrigation_infra: Literal["rainfed", "drip", "sprinkler", "furrow"] | None = None
+    stewardship_priority: Literal["groundwater_protection", "soil_health", "biodiversity", "balanced"] | None = None
+    risk_posture: Literal["downside_protection", "balanced", "max_yield"] | None = None
+
+
+class StrictTurnExtraction(BaseModel):
+    """Structured-output schema sent to the LLM for Pass 1 (converted to TurnExtraction)."""
+
+    decision_type: DecisionType = Field(
+        description="The decision the farmer is asking about. If the message only answers the "
+        "assistant's follow-up questions, keep the previous decision type."
+    )
+    decision_horizon: Literal["operational", "tactical", "strategic"] | None = Field(
+        default=None, description="operational = this week; tactical = this season; strategic = multi-year."
+    )
+    facts: ExtractedFacts = Field(default_factory=ExtractedFacts)
+
+    def to_turn_extraction(self) -> TurnExtraction:
+        return TurnExtraction(
+            decision_type=self.decision_type,
+            decision_horizon=self.decision_horizon,
+            extracted_fields=self.facts.model_dump(exclude_none=True),
+        )
+
+
+def _literal_values(annotation: Any) -> tuple[str, ...] | None:
+    """('organic', ...) from Literal[...] | None; None for free-text fields."""
+    from typing import get_args, get_origin
+
+    for arg in get_args(annotation) or (annotation,):
+        if get_origin(arg) is Literal:
+            return get_args(arg)
+    return None
+
+
+# Slot names the chat is allowed to set, and the allowed values for the enumerated ones
+EXTRACTABLE_SLOTS: frozenset[str] = frozenset(ExtractedFacts.model_fields)
+ALLOWED_VALUES: dict[str, tuple[str, ...]] = {
+    name: values
+    for name, field in ExtractedFacts.model_fields.items()
+    if (values := _literal_values(field.annotation)) is not None
+}

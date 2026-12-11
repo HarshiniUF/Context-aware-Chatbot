@@ -12,7 +12,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         db_path = Path(tmpdir) / "demo_farms.db"
         soil_tool = MockSoilTool()
-        weather_tool = MockWeatherTool(next_7d_precip_mm=45.0, accumulated_gdd=650.0)
+        weather_tool = MockWeatherTool(next_7d_precip_mm=45.0, accumulated_gdd=350.0)  # °C GDD
         market_tool = MockMarketTool()
 
         engine = GateOrchestrator(
