@@ -379,6 +379,73 @@ USER QUESTION: "{question}" """
     return None
 
 
+class FarmMentionResult(BaseModel):
+    location: Optional[str] = Field(
+        default=None,
+        description="The place ONLY if the question explicitly names one (village, town, district, county, "
+                    "region or country) or gives coordinates, formatted 'Place, Region, Country' with only the "
+                    "parts the user gave (e.g. 'Kitale, Kenya'). Keep the user's spelling. null if no place is named.")
+    crop: Optional[str] = Field(
+        default=None,
+        description="The crop the farmer grows or asks about, as its common English name in singular form "
+                    "(e.g. 'Sugarcane', 'Maize', 'Coffee', 'Banana', 'Peanut'). Any crop, tree crop, fruit, "
+                    "vegetable or pasture counts. Map synonyms: 'corn' -> 'Maize', 'groundnuts' -> 'Peanut', "
+                    "'paddy' -> 'Rice', 'sugar cane' -> 'Sugarcane'. Fix obvious misspellings. null if no crop is mentioned.")
+    season: Optional[str] = Field(
+        default=None,
+        description="The growing season or time the question is about, ONLY if the question names one, in the "
+                    "user's terms (e.g. 'Kharif', 'Rabi', 'Yasangi', 'long rains', 'next June', 'summer 2027'). "
+                    "null if no season or time is mentioned.")
+
+
+# Local names → one standard crop name, so the same crop always gets the same name in a chat
+CROP_SYNONYMS = {
+    "paddy": "Rice", "dhan": "Rice", "corn": "Maize", "groundnut": "Peanut", "groundnuts": "Peanut",
+    "sugar cane": "Sugarcane", "cane": "Sugarcane", "red gram": "Pigeon pea", "redgram": "Pigeon pea",
+    "tur": "Pigeon pea", "arhar": "Pigeon pea", "pigeonpea": "Pigeon pea", "bengal gram": "Chickpea",
+    "soya": "Soybean", "soy": "Soybean", "soybeans": "Soybean", "jowar": "Sorghum", "bajra": "Millet",
+    "chilli": "Chili", "chillies": "Chili", "chilies": "Chili",
+}
+
+
+def normalize_crop(name: Optional[str]) -> Optional[str]:
+    """'paddy' → 'Rice', 'sugar cane' → 'Sugarcane'; other names capitalized ('coffee' → 'Coffee')."""
+    name = (name or "").strip()
+    if not name:
+        return None
+    return CROP_SYNONYMS.get(name.lower(), name[:1].upper() + name[1:].lower())
+
+
+def extract_place_and_crop(question: str) -> tuple:
+    """
+    Place, crop and season named in the question, from ONE LLM call: (place, crop, season, error).
+    The crop is free text (not limited to a fixed list). If the LLM call fails, the crop falls back
+    to the keyword matcher, the place is None (unless coordinates are given) and error is the exception.
+    """
+    coord_match = re.search(r"(-?\d{1,2}\.\d+)\s*,\s*(-?\d{1,3}\.\d+)", question)
+    coords = f"{coord_match.group(1)}, {coord_match.group(2)}" if coord_match else None
+    try:
+        result = get_llm().with_structured_output(FarmMentionResult).invoke(
+            f"""Extract the farm location and the crop from a farmer's question.
+
+RULES:
+- Do NOT guess, infer or default. Return null for anything the question does not mention.
+- Location: only an explicitly named place or coordinates. A crop-named region counts as a place
+  when used as a location (e.g. 'Peanut Basin, Senegal', 'Corn Belt').
+- Crop: what the farmer grows or asks about, even inside a phrase like 'sugarcane grower',
+  'my cane fields' or 'Peanut Basin'. Use the common English name.
+- Season: only a cropping season or planting/harvest month the question names (e.g. 'Kharif',
+  'next rainy season', 'plant in June'). Short time windows like 'next week' or 'tomorrow' are not seasons.
+
+USER QUESTION: "{question}" """)
+    except Exception as e:
+        return coords, _extract_crop_fallback(question), None, e
+    place = coords or ((result.location or "").strip() or None)
+    crop = normalize_crop(result.crop) or _extract_crop_fallback(question)
+    season = (result.season or "").strip() or None
+    return place, crop, season, None
+
+
 def extract_crop_from_question(question: str) -> Optional[str]:
     """Extract crop name from user's question using LangChain's Structured Output."""
     try:

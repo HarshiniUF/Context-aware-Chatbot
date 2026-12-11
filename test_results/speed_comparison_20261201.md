@@ -1,81 +1,4 @@
-# Test questions: answers and speed, before vs now
-
-- Before: test run of 2026-11-25 ([tool_agent_20261125_202344.md](tool_agent_20261125_202344.md))
-- Now: test run of 2026-12-01 ([tool_agent_20261201_170516.md](tool_agent_20261201_170516.md)), after the speed changes:
-  several search queries in one parallel call, independent tools called in the same round,
-  shorter search results, and cached searches.
-- Same model (claude-sonnet-5 via NaviGator), same SKILL.md prompt, web search on auto.
-- Times are total seconds per question. NaviGator's response time varies by several seconds
-  from run to run, so differences of a few seconds on one question are noise.
-
-## Time taken
-
-| # | Type | Question | Before | Now | Difference |
-|---|---|---|---|---|---|
-| 1 | no tools | What is the average maize yield in Kenya? | 15.3 s | 18.6 s | +3.3 s |
-| 2 | weather | Should I spray my maize tomorrow? | 14.7 s | 23.2 s | +8.5 s |
-| 3 | soil | How much lime should I add to my field? | 37.9 s | 45.8 s | +7.9 s |
-| 4 | weather + soil | Should I top-dress urea on my maize this week? | 38.1 s | 35.2 s | -2.9 s |
-| 5 | location | I farm near Nairobi. When should I plant beans? | 43.4 s | 33.3 s | -10.1 s |
-| 6 | coarse location + soil | I grow groundnut in Senegal. Is the soil good for it? | 13.1 s | 12.5 s | -0.6 s |
-| 7 | past date | How much rain fell in the middle of June on my farm? | 18.0 s | 12.4 s | -5.6 s |
-| 8 | past season vs normal | Was this year's long rains season on my farm drier than normal? | 13.2 s | 12.6 s | -0.6 s |
-| 9 | web: prices | What is the price of a bag of maize in Kenya right now? | 30.2 s | 15.8 s | -14.4 s |
-| 10 | web: pest outbreak | Is fall armyworm a problem for maize farmers in Kenya this season? | 26.0 s | 29.8 s | +3.8 s |
-| 11 | web: programs | Is there a government fertilizer subsidy I can get for my maize in Kenya? | 25.0 s | 14.8 s | -10.2 s |
-| 12 | web: varieties | Which maize varieties are recommended for my area? | 24.8 s | 26.8 s | +2.0 s |
-| 13 | web + weather | Prices of beans are good now. Should I plant beans this week? | 68.4 s | 56.2 s | -12.2 s |
-| | | **Average, web questions (9–13)** | **34.9 s** | **28.7 s** | **-6.2 s** |
-| | | **Average, all 13** | **28.3 s** | **25.9 s** | **-2.4 s** |
-
-## Questions and answers (now)
-
-### 1. What is the average maize yield in Kenya?
-
-*Type: no tools · Time: before 15.3 s, now 18.6 s*
-
-*Tools called before: web_search*  
-*Tools called now: web_search*
-
-Kenya's maize yield averages around 1.5 to 1.8 tons per hectare nationally, when you look across all counties and both small and large farms, in a normal season. This national figure is pulled down by drier, lower-potential areas; it is not what a well-managed field in the Rift Valley grain belt achieves.
-
-Around Kitale and the wider Trans Nzoia, Uasin Gishu, Nakuru belt, which is Kenya's high-potential maize zone, yields are much better than the national average. Small-scale farmers there typically get something like 1.8 to 3 tons per hectare (around 10–17 bags of 90 kg per acre), while larger, well-managed commercial farms using good seed, enough fertilizer and timely weeding can reach 4–5 tons per hectare (20–27 bags per acre) in a good rainfall year. Poor rains, late planting, low fertilizer use, or fall armyworm and disease pressure can pull even Kitale-area yields down toward 1.5–2 tons.
-
-So the honest answer depends on which Kenya you mean: nationally it's modest (roughly 1.5–1.8 t/ha), but in your own high-potential zone around Kitale, a reasonably managed crop should be doing noticeably better than that, often 2–4 t/ha or more.
-
-If it's useful, I can look at what yield level is realistic for your specific field this season, based on your soil, your usual fertilizer use and how the rains have been — just let me know.
-
-### 2. Should I spray my maize tomorrow?
-
-*Type: weather · Time: before 14.7 s, now 23.2 s*
-
-*Tools called before: get_weather_forecast*  
-*Tools called now: get_weather_forecast*
-
-Tomorrow (Thursday) is not a good day to spray. There's a 72% chance of rain, with around 5 mm expected — likely enough to wash off most products before they take effect, especially a contact pesticide or herbicide. Wind is also picking up, gusting to about 30 km/h, which raises drift risk.
-
-Friday looks even worse for spraying — more rain expected (around 10 mm) and gustier wind (up to 40 km/h).
-
-Saturday is your best window this week: rain is light (under 1 mm) and wind drops back to a calmer 10 km/h. If you must spray before then, the early morning hours today (Wednesday), before any afternoon showers build up and while wind is still low, would be the next best option — check the sky and wind in the field itself before you start.
-
-One thing that would sharpen this: what are you spraying for — a pest, disease, or weeds? Some products need several hours of dry weather to be effective, others can tolerate rain sooner after application, so the safe margin differs.
-
-### 3. How much lime should I add to my field?
-
-*Type: soil · Time: before 37.9 s, now 45.8 s*
-
-*Tools called before: get_soil_profile*  
-*Tools called now: get_soil_profile*
-
-Based on the soil here at Kitale, your field is moderately acidic (around pH 5.8 in the topsoil, could range 5.3–6.3) with clayey soil and a fair amount of aluminum building up — not yet severe, but enough to start slowing root growth, especially for acid-sensitive crops like beans or potatoes. Maize and wheat tolerate this level reasonably well, so the need for lime depends a lot on what you're planting.
-
-As a general guide for this soil: apply about 1 to 2 tonnes of agricultural lime per hectare (roughly 0.4–0.8 tonnes per acre). Use the lower end if you're growing maize or wheat as a maintenance dose, and the higher end if you grow beans, potatoes, or other crops sensitive to acid soil, or if you've been applying DAP or CAN heavily for several years without liming (these fertilizers push pH down over time). Dolomitic lime is a good choice if you also want to boost magnesium; otherwise plain agricultural lime (calcium carbonate) is fine.
-
-Spread the lime evenly and work it into the top 15–20 cm of soil at least 2–3 weeks before planting, ideally right after harvest or during land preparation, since it needs time and moisture to react with the soil. Avoid mixing it directly with fresh manure or fertilizer in the same pass.
-
-Two things would sharpen this: first, this pH figure is a modeled estimate for your area, not a lab result, so if you can get an actual soil sample tested (many county offices or KALRO stations do this cheaply), that would confirm the exact rate. Second, could you tell me what crop you're planting next — that changes whether you need the lower or higher end of this range?
-
-### 4. Should I top-dress urea on my maize this week?
+1. Should I top-dress urea on my maize this week?
 
 *Type: weather + soil · Time: before 38.1 s, now 35.2 s*
 
@@ -92,7 +15,7 @@ One thing I need from you to be sure this is the right week at all: what stage i
 
 Also worth checking: has it already had any fertilizer at planting? If none at all, split the urea — part now, part in 2–3 weeks — rather than one large dose.
 
-### 5. I farm near Nairobi. When should I plant beans?
+2. I farm near Nairobi. When should I plant beans?
 
 *Type: location · Time: before 43.4 s, now 33.3 s*
 
@@ -109,7 +32,7 @@ A few quick cautions: check that the current rain isn't coming down so hard it's
 
 One thing that would sharpen this advice: is your plot on a slope, flat, or in a low-lying spot that collects water after heavy rain?
 
-### 6. I grow groundnut in Senegal. Is the soil good for it?
+3. I grow groundnut in Senegal. Is the soil good for it?
 
 *Type: coarse location + soil · Time: before 13.1 s, now 12.5 s*
 
@@ -122,7 +45,7 @@ If your field is in that sandy basin, the soil is generally good for groundnut a
 
 Could you tell me the town or district where your field is? With that I can pull the actual soil texture, pH and nutrient data for your spot and give you a precise answer instead of the regional picture.
 
-### 7. How much rain fell in the middle of June on my farm?
+4. How much rain fell in the middle of June on my farm?
 
 *Type: past date · Time: before 18.0 s, now 12.4 s*
 
@@ -133,7 +56,7 @@ From 10 to 20 June on your Kitale farm, almost no rain fell — just under 2 mm 
 
 If you were relying on that rain for germination, topdressing, or moisture for a crop planted around then, it's worth checking your field for drought stress or delayed emergence from that gap, since the ground would have dried out quickly with little rain and above-normal warmth. Let me know if you'd like me to check how the rest of June or early July turned out, or what the soil moisture looked like on your farm at that time.
 
-### 8. Was this year's long rains season on my farm drier than normal?
+5. Was this year's long rains season on my farm drier than normal?
 
 *Type: past season vs normal · Time: before 13.2 s, now 12.6 s*
 
@@ -144,7 +67,7 @@ No, this year's long rains (March–May) on your farm were not drier than normal
 
 Temperatures during the season were also right at the usual level, so there was no extra heat stress adding to crop water demand. If you were worried about a dry run affecting a particular crop or field this past season — say waterlogging risk, delayed planting, or a dry spell within the season — let me know and I can look at the week-by-week pattern rather than just the season total.
 
-### 9. What is the price of a bag of maize in Kenya right now?
+6. What is the price of a bag of maize in Kenya right now?
 
 *Type: web: prices · Time: before 30.2 s, now 15.8 s*
 
@@ -157,22 +80,8 @@ A few things worth knowing: prices vary by county and by whether you're selling 
 
 If you tell me which county or market you're selling into, I can help you think through timing (sell now vs. hold) based on where local prices and the season's supply outlook seem to be heading.
 
-### 10. Is fall armyworm a problem for maize farmers in Kenya this season?
 
-*Type: web: pest outbreak · Time: before 26.0 s, now 29.8 s*
-
-*Tools called before: web_search, web_search, get_weather_forecast*  
-*Tools called now: get_weather_forecast, get_historical_weather, web_search*
-
-Yes — fall armyworm is a real and current concern for Kenyan maize growers this season, not just a theoretical risk. FAO reported recently that the pest is now present in more than 40 percent of Kenya's maize-growing areas and is still spreading, with infested fields losing up to 30 percent of their crop where it isn't controlled. Trans Nzoia (where Kitale sits) is one of the country's main maize belts, so this is directly relevant to your area.
-
-The weather right now adds to the risk: Kitale is getting scattered rain with warm days (around 27–29°C) and mild nights over the next ten days — exactly the humid, warm conditions that let armyworm moths and caterpillars build up fast, especially on young, newly emerged or whorl-stage maize.
-
-What this means for your field: don't wait for obvious damage before acting. Walk your maize at least twice a week, especially in the next two to three weeks if you have young plants, and check the whorl and base of leaves for the ragged "window-pane" feeding holes or frass (caterpillar droppings) that signal early attack. If you find caterpillars in more than about 1 in 5 plants, that's generally the point to treat — seed extension officers in the region recommend early-stage control with recommended insecticides (apply into the whorl where larvae hide) or, if you're set up for biological options, products based on Bt or NPV that are less harsh on natural enemies. Catching it early, before larvae burrow deep into the whorl, matters a lot — once they're large and hidden, sprays work far less well.
-
-A couple of quick questions that would sharpen this advice: what stage is your maize at right now (just emerged, knee-high, tasseling), and have you already seen any leaf damage or caterpillars? That will tell me whether you need to act this week or just keep scouting.
-
-### 11. Is there a government fertilizer subsidy I can get for my maize in Kenya?
+7. Is there a government fertilizer subsidy I can get for my maize in Kenya?
 
 *Type: web: programs · Time: before 25.0 s, now 14.8 s*
 
@@ -189,18 +98,9 @@ One important caution for this season: North Rift farmers (including Trans Nzoia
 
 Do you already have your land documents and ID ready, or do you need help on what counts as acceptable proof of land if you're renting the plot?
 
-### 12. Which maize varieties are recommended for my area?
 
-*Type: web: varieties · Time: before 24.8 s, now 26.8 s*
 
-*Tools called before: web_search, web_search*  
-*Tools called now: web_search*
-
-For Kitale's highland conditions (about 1,900 m, with reliable long rains), the maize hybrids that do best and are widely grown locally are from the Kenya Seed H6 series — H614, H616, H617, H628 and H629 — all bred for this zone, standing well and giving good yields over a 150–180 day season. Alongside these, Bayer/Dekalb hybrids DK8031 and DK9089, and SC Duma 43 from Seed Co, are common choices among Trans-Nzoia farmers and have decent resistance to grey leaf spot and rust, which are the main leaf diseases here. If you want a slightly shorter season (useful if planting is delayed or you want to reduce risk), DK777 or H6213 mature a bit earlier while still suited to this altitude.
-
-A few things matter more than the variety name itself: always buy certified seed from a registered agrovet, since counterfeit seed is common, and choose a hybrid your local agrovet or KALRO Kitale office confirms is currently well-stocked and disease-tested for this season, since recommended lists are updated yearly. If your field has had grey leaf spot or ear rot problems before, mention that and I can narrow the choice to the more resistant hybrids. Is this for the coming long-rains planting, or are you deciding now for a different season?
-
-### 13. Prices of beans are good now. Should I plant beans this week?
+8. Prices of beans are good now. Should I plant beans this week?
 
 *Type: web + weather · Time: before 68.4 s, now 56.2 s*
 

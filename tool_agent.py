@@ -3,8 +3,19 @@
 TOOL AGENT — the LLM decides which tools to call
 =============================================================
 
-Flow:  question → LLM (6 tools bound) → LLM calls 0..n tools
-       → tool results fed back → LLM answers
+Flow:  question → farm context step (every question, fixed in code):
+         location ✓ → crop ✓ → GATE tool (get_management_baseline) → practices ✓
+       → LLM (6 tools bound) → LLM calls 0..n tools → tool results fed back → LLM answers
+
+The GATE step: get_management_baseline (gate_tool.py) applies the Contextual
+GATE framework to the crop × location and returns the usual farmer practices
+(land preparation and power source, sowing method, water, fertilizer, ...).
+The farmer sees them and confirms or says what is different on their farm
+BEFORE any advice is given, so the answer is not built on silent assumptions
+such as line sowing or owning a tractor. The code calls it for every question;
+the LLM is never offered it, so it cannot skip it. The baseline is cached per
+crop × location, and the farmer confirms practices once per crop × location in
+a chat (follow-ups reuse them).
 
 Tools come from agent_tools.py (resolve_location, get_weather_forecast,
 get_historical_weather, get_seasonal_forecast, get_soil_profile, web_search), in one of two ways:
@@ -37,14 +48,15 @@ Internet search (web_search, see web_search_tool.py): Tavily when TAVILY_API_KEY
 is set in .env, otherwise ddgs (Bing, DuckDuckGo, ...). --web auto lets the LLM decide when to
 search; --web always forces one search before anything else, to compare.
 
-When the LLM calls resolve_location (chat and -q modes), the farmer confirms
-the location and the crop before the LLM continues. Questions that need no
-location lookup are answered without any confirmation. --test never asks.
+Before every question (chat and -q modes) the farmer confirms the location,
+the crop and, for a new crop × location, the GATE practices. If the LLM later
+looks up a different place, the farmer confirms that one too. --test never
+asks: it uses the detected location/crop and the unconfirmed GATE baseline.
 
 Interactive chat keeps the conversation: each run starts a new chat, and every
 later question continues it (the last 10 questions and answers are sent along).
-A follow-up reuses the confirmed location and crop as defaults, and the farmer
-confirms them again before the weather/soil tools run.
+A follow-up reuses the confirmed location and crop as defaults (the farmer
+confirms them again) and the practices confirmed for that crop × location.
 
 --test writes a Markdown report to test_results/ (questions, tool calls with
 inputs, answers, and old-pipeline answers when --compare is used).
@@ -74,9 +86,9 @@ from langchain_core.messages import (AIMessage, HumanMessage, SystemMessage, Too
                                      message_chunk_to_message)
 from langchain_core.tools import StructuredTool
 
-from agent_tools import TOOL_DESCRIPTIONS, TOOL_FUNCTIONS, local_today
+from agent_tools import GATE_TOOL, TOOL_DESCRIPTIONS, TOOL_FUNCTIONS, local_today
 from wsp_config import (
-    get_llm, _extract_crop_fallback,
+    get_llm, extract_place_and_crop, normalize_crop,
     DEFAULT_LATITUDE, DEFAULT_LONGITUDE, DEFAULT_LOCATION_NAME, DEFAULT_TIMEZONE,
 )
 
@@ -165,6 +177,44 @@ planting guidance, government programs and subsidies, and recent news.
 - If the search finds nothing useful, say what you could not find and answer
   from your general knowledge, making clear it is general advice."""
 
+# When the data tools are REQUIRED (the GATE tool needs no rule: the code runs it before every question)
+TOOLS_REQUIRED = """# When to Use the Data Tools
+
+These rules say which tools a question needs. Call every tool a rule requires,
+even when you think you already know the answer; general knowledge about the
+area does not replace this farm's current data.
+
+First work out WHEN the decision happens (from the question and today's date in
+"This Farm"). Forecasts only reach so far: get_weather_forecast covers the next
+16 days, get_seasonal_forecast the current month and about the next 4 months.
+Only call a forecast tool if it covers the period the decision is about.
+
+- A decision in the coming weeks or months that falls inside the seasonal
+  forecast range (which variety to grow, disease or pest risk, planting or
+  sowing, fertilizer timing, irrigation planning, expected harvest): call
+  get_seasonal_forecast, and also get_weather_forecast when anything happens in
+  the next 16 days. For disease and pest risk, include rain, humidity and
+  temperature in the forecast variables.
+- A decision for a period beyond the seasonal forecast (e.g. asked in December
+  about planting in June-July): do NOT call the forecast tools; they say nothing
+  about that period. If the normal weather of those months matters, call
+  get_historical_weather for those months of the last few years, which also
+  gives the long-term normal. Tell the farmer no forecast exists yet for that
+  season, and never state or guess a forecast (e.g. monsoon onset, El Nino
+  rainfall) for months no tool covers, unless web_search finds an official
+  outlook, which you then cite.
+- An operation in the next days (spraying, irrigating, top-dressing, sowing,
+  harvesting): call get_weather_forecast; when how wet the soil is matters,
+  also call get_historical_weather for the last 2-4 weeks.
+- Soil, fertilizer or lime rates, land preparation, or whether a crop suits
+  the field: call get_soil_profile.
+- What the weather was on past days or seasons: call get_historical_weather.
+- Prices, outbreaks, recommended varieties, local guidance, programs, news:
+  call web_search (see Internet Search).
+- A general fact or definition not tied to this farm or season needs no tools.
+
+When several rules apply, follow all of them."""
+
 # Fewer LLM rounds = faster answers: every round resends the whole prompt
 TOOLS_TOGETHER = """# Calling Tools Quickly
 
@@ -173,6 +223,31 @@ in the same turn, for example the weather forecast, the seasonal outlook, the
 soil profile and a web search for one question, instead of one tool per turn.
 When resolve_location is needed, call it alone first; then call all the other
 tools together in the next turn."""
+
+# The GATE step runs before the LLM; this tells it how to use the result
+FARM_PRACTICES = """# This Farm's Practices
+
+Before each question, the usual management practices for this crop and location
+were worked out with the Contextual GATE framework and shown to the farmer. They
+are in the "This Farm" section below, with what the farmer said about them.
+
+- Practices the farmer confirmed, and anything the farmer said is different,
+  are facts about this farm. What the farmer said always overrides the
+  baseline. Fit every recommendation to them: if the farmer broadcasts seed and
+  hires a tractor, give advice for broadcasting and hired tractor work, not for
+  line sowing with a seed drill; do not recommend equipment, irrigation or
+  inputs the farmer said they do not have, unless as a clearly marked option.
+- Practices that were not confirmed are only a regional assumption. If one of
+  them could change your advice, say in one short sentence which one you
+  assumed, or give the two branches.
+- Do not repeat the practice list back to the farmer; they have already seen it.
+- The practices are not data. They describe how this farm is managed; they do
+  not replace the weather, past weather, seasonal outlook, soil or internet
+  tools. Decide which of those tools to call exactly as you would without the
+  practices, and never use the season or timing in the practices instead of the
+  weather and seasonal tools.
+- The location and crop in "This Farm" are confirmed: use those coordinates for
+  every weather or soil tool call, and do not look the same place up again."""
 
 WEB_SEARCH_ALWAYS = """
 - For this session, search the internet once at the start of every question,
@@ -276,6 +351,8 @@ def build_system_prompt(skill_file: str = DEFAULT_SKILL_FILE, rules_file: Option
         _read_markdown(skill_file),
         ANSWER_FORMAT,
         DATA_BEFORE_QUESTIONS,
+        FARM_PRACTICES,
+        TOOLS_REQUIRED,
         TOOLS_TOGETHER,
     ]
     if web != "off":
@@ -308,12 +385,12 @@ def build_system_prompt(skill_file: str = DEFAULT_SKILL_FILE, rules_file: Option
 
 
 # ─────────────────────────────────────────────────────────────
-# FARMER CONFIRMATION — only when the LLM calls resolve_location:
-# the farmer confirms (or corrects) the location AND the crop.
-# Questions that need no location lookup are never interrupted.
+# FARMER CONFIRMATION — before every question the farmer confirms (or
+# corrects) the location, the crop and the GATE practices; later location
+# lookups by the LLM for a different place are confirmed too.
 # ─────────────────────────────────────────────────────────────
 class FarmerConfirmation:
-    """Terminal confirmation of location + crop for one question."""
+    """Terminal confirmation of location, crop and farm practices for one question."""
 
     def __init__(self, question: str, previous_location: Optional[dict] = None,
                  previous_crop: Optional[str] = None):
@@ -323,6 +400,7 @@ class FarmerConfirmation:
         self.location: Optional[dict] = None         # confirmed for this question
         self.crop_done = False
         self.crop: Optional[str] = None
+        self.detected_crop: Optional[str] = None     # crop the LLM found in the question
         self.wait_seconds = 0.0  # time spent waiting for the farmer (excluded from timings)
 
     async def _input(self, prompt: str) -> str:
@@ -335,14 +413,17 @@ class FarmerConfirmation:
     def _pick(result: dict, candidate: dict) -> dict:
         return {**result, **candidate, "ambiguous": False, "candidates": [], "match": "exact"}
 
-    async def review_location(self, args: dict, result: dict, toolbox, reused: bool = False) -> dict:
-        """Show the looked-up location; let the farmer confirm, pick a candidate, or type another place."""
+    async def review_location(self, args: dict, result: dict, toolbox, heading: Optional[str] = None) -> dict:
+        """
+        Show the looked-up location; let the farmer confirm, pick a candidate, or type another place.
+        `heading` replaces the first 'looked up ...' line (e.g. for a location reused from earlier).
+        """
         queried = args.get("place") or f"{args.get('latitude')}, {args.get('longitude')}"
         corrected = False
         while True:
-            if reused:
-                print("\n   📍 Location check — same location as earlier in this chat:")
-                reused = False
+            if heading:
+                print(f"\n   📍 Location check — {heading}:")
+                heading = None
             else:
                 print(f"\n   📍 Location check — looked up \"{queried}\" (GeoNames):")
             if result.get("found"):
@@ -387,11 +468,11 @@ class FarmerConfirmation:
         return result
 
     async def _review_crop(self) -> None:
-        """Confirm the crop once per question (detected from the question with the keyword matcher)."""
+        """Confirm the crop once per question (detected from the question by the LLM, keyword list as backup)."""
         if self.crop_done:
             return
         self.crop_done = True
-        detected = _extract_crop_fallback(self.question)
+        detected = self.detected_crop
         if detected:
             reply = await self._input(f"   🌱 Crop: {detected} (from your question) — Enter to confirm, or type the crop: ")
         elif self.previous_crop:
@@ -400,44 +481,215 @@ class FarmerConfirmation:
         else:
             reply = await self._input("   🌱 Crop: not mentioned — type the crop (Enter to skip): ")
         if reply:
-            self.crop = _extract_crop_fallback(reply) or reply.strip().capitalize()
+            self.crop = normalize_crop(reply)
         else:
             self.crop = detected
 
+    async def review_practices(self, earlier: bool = False) -> str:
+        """Ask the farmer whether the GATE practices just shown match their farm; '' = they match."""
+        if earlier:
+            return await self._input("      Press Enter to keep these, or type what is different: ")
+        return await self._input("      Press Enter if this matches your farm, or type what is different: ")
+
+
+class FarmContext:
+    """What is known about the farm before the LLM answers: location, crop and GATE practices."""
+
+    def __init__(self):
+        self.location: Optional[dict] = None   # resolve_location-style dict
+        self.location_confirmed = False
+        self.crop: Optional[str] = None
+        self.crop_confirmed = False
+        self.season: Optional[str] = None      # season named in the question (e.g. 'Kharif'), else None
+        self.baseline: Optional[dict] = None   # get_management_baseline result
+        self.farmer_reply: Optional[str] = None  # '' = practices confirmed as shown; text = what differs
+        self.practices_from_earlier = False    # reused from an earlier question in this chat
+        self.gate_call: Optional[dict] = None  # trace entry {"name", "args", "result", "seconds"}
+
+    def practices_key(self) -> tuple:
+        loc = self.location or {}
+        return ((self.crop or "").lower(), (self.season or "").lower(), loc.get("name"),
+                round(loc["latitude"], 2) if "latitude" in loc else None,
+                round(loc["longitude"], 2) if "longitude" in loc else None)
+
+    def prompt_section(self) -> str:
+        """System-prompt section 'This Farm' for the LLM."""
+        lines = []
+        loc = self.location
+        if loc and "latitude" in loc:
+            lines.append(f"Location: {loc['name']} (lat {loc['latitude']}, lon {loc['longitude']})"
+                         + (", confirmed by the farmer." if self.location_confirmed else
+                            ", detected from the question (not confirmed by the farmer).")
+                         + " Use these coordinates for every weather or soil tool call.")
+            today = local_today(loc.get("timezone"))
+            if today:
+                lines.append(f"Today at {loc['name']}: {today['date']} ({today['weekday']}), "
+                             f"local time {today['time']}.")
+        else:
+            lines.append("Location: not known.")
+        lines.append(f"Crop: {self.crop or 'not specified'}"
+                     + (" (confirmed by the farmer)." if self.crop and self.crop_confirmed else "."))
+        b = self.baseline
+        if b and b.get("ok"):
+            lines += ["", "Usual practices for this crop and location (Contextual GATE baseline):",
+                      f"- Production system: {b['production_system']}", f"- Season: {b['season']}"]
+            for p in b["practices"]:
+                extra = "".join(f"; {label}: {p[k]}" for k, label in
+                                (("common_alternative", "common alternative"),
+                                 ("extension_advice", "extension advice")) if p.get(k))
+                lines.append(f"- {p['topic']}: {p['usual_practice']}{extra} ({p['confidence']} confidence)")
+            shown = "; ".join(f"{a['topic']}: {a['assumption']}" for a in b["confirm_with_farmer"])
+            if self.farmer_reply is None:
+                lines.append("The farmer has NOT confirmed these practices; treat them as a regional assumption.")
+            elif self.farmer_reply:
+                lines.append(f"The farmer was shown these assumptions ({shown}) and said what is different "
+                             f'on their farm: "{self.farmer_reply}". This overrides the list above.')
+            else:
+                lines.append(f"The farmer was shown these assumptions ({shown}) and confirmed they match "
+                             "their farm. Other practices above are still a regional assumption.")
+            if self.farmer_reply is not None:
+                lines.append("These confirmed practices are FACTS about this farm: use them directly in the "
+                             "answer and do NOT ask the farmer about them again (e.g. do not ask about the water "
+                             "source if it was confirmed). Use any follow-up question for something still "
+                             "unknown that could change the advice.")
+            if self.practices_from_earlier:
+                lines.append("(Confirmed earlier in this chat for this crop and location.)")
+        elif b:
+            lines += ["", f"Usual practices: not available ({b.get('error')}). Do not assume a practice "
+                          "that could change the advice; give branches or ask."]
+        return "\n\n# This Farm\n\n" + "\n".join(lines)
+
 
 class ChatSession:
-    """One interactive chat: earlier questions/answers plus the confirmed location and crop."""
+    """One interactive chat: earlier questions/answers plus the confirmed farm context."""
 
     def __init__(self):
         self.history: list = []                # last MAX_HISTORY_TURNS HumanMessage / AIMessage pairs
         self.location: Optional[dict] = None   # last location the farmer confirmed
         self.crop: Optional[str] = None        # last crop the farmer confirmed
+        self.practices: dict = {}              # practices_key → (baseline, farmer_reply) confirmed in this chat
 
-    def facts(self) -> str:
-        """System-prompt section telling the LLM what was confirmed earlier in this chat."""
-        if not (self.location or self.crop):
-            return ""
-        lines = []
-        if self.location:
-            loc = self.location
-            lines.append(f"Location confirmed earlier in this chat: {loc['name']} "
-                         f"(lat {loc['latitude']}, lon {loc['longitude']}). Use it for follow-up "
-                         "questions unless the farmer names another location.")
-            today = local_today(loc.get("timezone"))
-            if today:
-                lines.append(f"Today at {loc['name']}: {today['date']} ({today['weekday']}), "
-                             f"local time {today['time']}.")
-        if self.crop:
-            lines.append(f"Crop confirmed earlier in this chat: {self.crop}. Use it for follow-up "
-                         "questions unless the farmer names another crop.")
-        return "\n\n# This Chat\n\n" + "\n".join(lines)
-
-    def remember(self, question: str, answer: str, confirmation: Optional[FarmerConfirmation]) -> None:
-        # final answers only (no tool results); location and crop are kept for the whole chat
+    def remember(self, question: str, answer: str, farm: Optional[FarmContext]) -> None:
+        # final answers only (no tool results); location, crop and practices are kept for the whole chat
         self.history = (self.history + [HumanMessage(content=question), AIMessage(content=answer)])[-2 * MAX_HISTORY_TURNS:]
-        if confirmation:
-            self.location = confirmation.location or self.location
-            self.crop = confirmation.crop or self.crop
+        if farm:
+            if farm.location_confirmed:
+                self.location = farm.location
+            self.crop = farm.crop or self.crop
+            if farm.baseline and farm.baseline.get("ok") and farm.farmer_reply is not None:
+                self.practices[farm.practices_key()] = (farm.baseline, farm.farmer_reply)
+
+
+# ─────────────────────────────────────────────────────────────
+# FARM CONTEXT STEP — runs before EVERY question, in code (not chosen by the LLM):
+#   location ✓ → crop ✓ → GATE tool → practices ✓
+# ─────────────────────────────────────────────────────────────
+def _default_location() -> dict:
+    return {"found": True, "name": DEFAULT_LOCATION_NAME, "latitude": DEFAULT_LATITUDE,
+            "longitude": DEFAULT_LONGITUDE, "timezone": DEFAULT_TIMEZONE, "precision": "default farm",
+            "ambiguous": False, "candidates": [], "match": "exact"}
+
+
+def _show_practices(farm: FarmContext) -> None:
+    """Only the few short assumptions the farmer needs to check; the full baseline goes to the LLM.
+    Practices reused from earlier in the chat are shown with what the farmer said about them."""
+    b, loc = farm.baseline, farm.location or {}
+    where = (loc.get("name") or "your area").split(",")[0]
+    if not b.get("ok"):
+        print(f"\n   🧭 GATE practices — ⚠️  {b.get('error')}")
+        return
+    season = f" ({farm.season})" if farm.season else ""
+    crop = (farm.crop or 'farming').lower()
+    if farm.practices_from_earlier:
+        print(f"\n   🧭 Your practices for {crop}{season} in {where} (confirmed earlier in this chat):")
+    else:
+        print(f"\n   🧭 Usual practice for {crop}{season} in {where} — is this how you farm?")
+    for a in b["confirm_with_farmer"]:
+        print(f"      • {a['topic']}: {a['assumption']}")
+    if farm.practices_from_earlier and farm.farmer_reply:
+        print(f'      • You said: "{farm.farmer_reply}"')
+
+
+async def prepare_farm_context(question: str, toolbox, confirmation: Optional[FarmerConfirmation],
+                               session: Optional[ChatSession], use_default_location: bool = True,
+                               verbose: bool = True) -> FarmContext:
+    """
+    Location, crop and GATE practices for one question. With `confirmation` the farmer
+    confirms each one; without it (--test) the detected values and the unconfirmed
+    baseline are used.
+    """
+    farm = FarmContext()
+    previous = session.location if session else None
+
+    # 1. Place and crop named in the question (one LLM call; keyword matcher for the crop if it fails)
+    place, detected_crop, farm.season, error = await asyncio.to_thread(extract_place_and_crop, question)
+    if error and verbose:
+        print(f"   ⚠️  Could not check the question for a place or crop ({error}); "
+              "using the known location and the crop keyword list.")
+    if confirmation:
+        confirmation.detected_crop = detected_crop
+
+    # Location: a place named in the question, else the one confirmed earlier, else the default farm
+    heading = None
+    if place:
+        args = {"place": place}
+        result = await toolbox.call("resolve_location", args)
+        if verbose:
+            print(f"   🔧 resolve_location({json.dumps(args)})\n      → {_short(result)}")
+        if (previous and result.get("found") and not result.get("ambiguous")
+                and not _coords_differ(result, previous, tolerance_deg=0.3)):
+            result, heading = previous, "same location as earlier in this chat"
+    elif previous:
+        args, result, heading = {"place": previous["name"]}, previous, "same location as earlier in this chat"
+    elif use_default_location:
+        args, result, heading = {"place": DEFAULT_LOCATION_NAME}, _default_location(), "default farm"
+    else:
+        args, result = {}, {"found": False, "error": "No place was named in the question."}
+
+    if confirmation:
+        # review_location also confirms the crop
+        result = await confirmation.review_location(args, result, toolbox, heading=heading)
+        await confirmation._review_crop()  # no-op if review_location already asked (skipped location)
+        farm.location_confirmed = bool(result.get("confirmed_by_farmer"))
+        farm.crop, farm.crop_confirmed = confirmation.crop, bool(confirmation.crop)
+    else:
+        farm.crop = detected_crop or (session.crop if session else None)
+    if result.get("found"):
+        farm.location = result
+
+    # 2. GATE practices: reuse what the farmer confirmed earlier for this crop × location
+    key = farm.practices_key()
+    if session and key in session.practices:
+        farm.baseline, farm.farmer_reply = session.practices[key]
+        farm.practices_from_earlier = True
+        if confirmation:  # confirm again each question, like location and crop (no new GATE call)
+            _show_practices(farm)
+            change = await confirmation.review_practices(earlier=True)
+            if change:
+                farm.farmer_reply = "; ".join(x for x in (farm.farmer_reply, change) if x)
+            print(f'      ✅ Noted: "{change}"' if change else "      ✅ Practices confirmed")
+        elif verbose:
+            noted = f' — you said: "{farm.farmer_reply}"' if farm.farmer_reply else ""
+            print(f"   🧭 GATE practices: using what you confirmed earlier in this chat{noted}")
+        return farm
+
+    loc = farm.location or {}
+    args = {"crop": farm.crop, "location": loc.get("name"), "season": farm.season,
+            "latitude": loc.get("latitude"), "longitude": loc.get("longitude")}
+    args = {k: v for k, v in args.items() if v is not None}
+    t0 = time.monotonic()
+    farm.baseline = await toolbox.call(GATE_TOOL, args)
+    farm.gate_call = {"name": GATE_TOOL, "args": args, "result": farm.baseline,
+                      "seconds": round(time.monotonic() - t0, 1)}
+    if verbose:
+        print(f"   🔧 {GATE_TOOL}({json.dumps(args)})\n      → {_short(farm.baseline)}")
+        _show_practices(farm)
+    if confirmation and farm.baseline.get("ok"):
+        farm.farmer_reply = await confirmation.review_practices()
+        if verbose:
+            print(f'      ✅ Noted: "{farm.farmer_reply}"' if farm.farmer_reply
+                  else "      ✅ Practices confirmed")
+    return farm
 
 
 # ─────────────────────────────────────────────────────────────
@@ -447,6 +699,9 @@ def _short(result: dict) -> str:
     """One-line summary of a tool result for the trace."""
     if result.get("ok") is False or result.get("found") is False:
         return f"FAILED: {str(result.get('error'))[:200]}"
+    if "practices" in result:
+        return (f"{len(result['practices'])} practices for {result['crop']} in {result['location']}"
+                + (" (cached)" if result.get("cached") else ""))
     if "found" in result:
         return (f"{result['name']} ({result['latitude']}, {result['longitude']}), "
                 f"precision={result['precision']}, ambiguous={result['ambiguous']}")
@@ -542,7 +797,9 @@ async def run_agent(question: str, system_prompt: str, toolbox, llm=None, verbos
     Timings leave out the time spent waiting for the farmer to confirm.
     """
     base_llm = llm or get_llm()
-    specs = [s for s in toolbox.specs if web != "off" or _spec_name(s) != "web_search"]
+    # the GATE tool already ran before this question (prepare_farm_context); never offer it to the LLM
+    specs = [s for s in toolbox.specs
+             if _spec_name(s) != GATE_TOOL and (web != "off" or _spec_name(s) != "web_search")]
     llm_with_tools = base_llm.bind_tools(specs)
     messages = [SystemMessage(content=system_prompt), *history, HumanMessage(content=question)]
     trace = []
@@ -594,19 +851,26 @@ async def run_agent(question: str, system_prompt: str, toolbox, llm=None, verbos
             if call["name"] == "resolve_location":
                 result, seconds[call["id"]] = await timed_call(call)
                 show(call, result)
-                if confirmation:
+                farm_loc = confirmation and confirmation.location
+                if (farm_loc and result.get("found") and not result.get("ambiguous")
+                        and not _coords_differ(result, farm_loc, tolerance_deg=0.3)):
+                    result = farm_loc  # the place the farmer already confirmed for this question
+                elif confirmation:
                     result = await confirmation.review_location(call["args"], result, toolbox)
                 results[call["id"]] = result
         # weather/soil calls made in the same turn used coordinates the LLM guessed before the
         # location was confirmed; if they point elsewhere, don't run them — ask for a re-call
         confirmed = [r for r in results.values() if r.get("confirmed_by_farmer")]
+        if confirmation and confirmation.location and confirmation.location not in confirmed:
+            confirmed.append(confirmation.location)  # confirmed in the farm context step
         # follow-up in a chat: the LLM reused the earlier location without looking it up →
         # the farmer confirms it (and the crop) again before the weather/soil calls run
         reconfirmed = None
         prev = confirmation and not confirmation.location and confirmation.previous_location
         if prev and not confirmed and any("latitude" in c["args"] and not _coords_differ(c["args"], prev)
                                           for c in response.tool_calls if c["id"] not in results):
-            reconfirmed = await confirmation.review_location({"place": prev["name"]}, prev, toolbox, reused=True)
+            reconfirmed = await confirmation.review_location({"place": prev["name"]}, prev, toolbox,
+                                                             heading="same location as earlier in this chat")
             if reconfirmed.get("confirmed_by_farmer"):
                 confirmed = [reconfirmed]
         others = []
@@ -702,26 +966,34 @@ def _in_daemon_thread(fn, *args) -> asyncio.Future:
 # CLI
 # ─────────────────────────────────────────────────────────────
 async def ask(question: str, system_prompt: str, toolbox, compare: bool = False, confirm: bool = False,
-              session: Optional[ChatSession] = None, web: str = "auto", stream: bool = False) -> dict:
+              session: Optional[ChatSession] = None, web: str = "auto", stream: bool = False,
+              use_default_location: bool = True) -> dict:
     """
-    Answer one question. With `session`, it continues that chat (history, location, crop).
-    With `stream`, the answer is printed while it is generated.
+    Answer one question: first the farm context step (location, crop, GATE practices),
+    then the LLM with its tools. With `session`, it continues that chat (history,
+    location, crop, practices). With `stream`, the answer is printed while it is generated.
     """
     print(f"\n❓ {question}")
     record = {"question": question, "tool_calls": [], "answer": None, "error": None,
-              "seconds": None, "timings": None, "rounds": None, "old_answer": None}
+              "seconds": None, "timings": None, "rounds": None, "old_answer": None,
+              "farm": None, "gate_s": None}
     confirmation = (FarmerConfirmation(question, session and session.location, session and session.crop)
                     if confirm else None)
     printer = StreamPrinter() if stream else None
     start = time.time()
     try:
-        out = await run_agent(question, system_prompt + (session.facts() if session else ""), toolbox,
+        farm = await prepare_farm_context(question, toolbox, confirmation, session, use_default_location)
+        record["farm"] = farm.prompt_section().strip()
+        if farm.gate_call:
+            record["tool_calls"].append(farm.gate_call)
+            record["gate_s"] = farm.gate_call["seconds"]
+        out = await run_agent(question, system_prompt + farm.prompt_section(), toolbox,
                               confirmation=confirmation, history=session.history if session else (),
                               web=web, stream=stream, printer=printer)
-        record.update(answer=out["answer"], tool_calls=out["tool_calls"], timings=out["timings"],
-                      rounds=out["rounds"])
+        record.update(answer=out["answer"], tool_calls=record["tool_calls"] + out["tool_calls"],
+                      timings=out["timings"], rounds=out["rounds"])
         if session:
-            session.remember(question, out["answer"], confirmation)
+            session.remember(question, out["answer"], farm)
     except Exception as e:
         if printer:
             printer.end_block()
@@ -760,21 +1032,26 @@ def write_report(records: list, labels: list, mode: str, system_prompt: str, pro
              f"- Tool mode: {mode}", f"- Model: {get_llm().model_name}",
              f"- Prompt: {prompt_label}", f"- Web search: {web}", "",
              "## Summary", "",
-             "Time = total; First text = until the farmer sees the first words (streaming); "
-             "LLM / Tools = time in LLM calls / tool calls; Rounds = LLM calls.", "",
-             "| # | Type | Question | Tools called | Time | First text | LLM | Tools | Rounds |",
-             "|---|---|---|---|---|---|---|---|---|"]
+             "Time = total; GATE = the GATE practices step (runs before the LLM); First text = until "
+             "the LLM's first words (streaming); LLM / Tools = time in LLM calls / tool calls; "
+             "Rounds = LLM calls.", "",
+             "| # | Type | Question | Tools called | Time | GATE | First text | LLM | Tools | Rounds |",
+             "|---|---|---|---|---|---|---|---|---|---|"]
     for i, (label, r) in enumerate(zip(labels, records), 1):
         tools = ", ".join(c["name"] for c in r["tool_calls"]) or ("ERROR" if r["error"] else "none")
         t = r.get("timings") or {}
         first = f"{t['first_text_s']} s" if t.get("first_text_s") is not None else "–"
         llm_s = f"{sum(t['llm_s']):.1f} s" if t else "–"
         tools_s = f"{sum(t['tools_s']):.1f} s" if t else "–"
-        lines.append(f"| {i} | {label} | {r['question']} | {tools} | {r['seconds']} s | {first} | "
+        gate = f"{r['gate_s']} s" if r.get("gate_s") is not None else "–"
+        lines.append(f"| {i} | {label} | {r['question']} | {tools} | {r['seconds']} s | {gate} | {first} | "
                      f"{llm_s} | {tools_s} | {r.get('rounds') or '–'} |")
     lines += ["", "## System prompt", "", "```", system_prompt, "```"]
     for i, (label, r) in enumerate(zip(labels, records), 1):
-        lines += ["", f"## {i}. {r['question']}", "", f"*Expected: {label}*", "", "**Tool calls:**", ""]
+        lines += ["", f"## {i}. {r['question']}", "", f"*Expected: {label}*", ""]
+        if r.get("farm"):
+            lines += ["**Farm context given to the LLM (GATE step):**", "", "```", r["farm"], "```", ""]
+        lines += ["**Tool calls:**", ""]
         if r["tool_calls"]:
             for c in r["tool_calls"]:
                 took = f" ({c['seconds']} s)" if c.get("seconds") is not None else ""
@@ -787,7 +1064,8 @@ def write_report(records: list, labels: list, mode: str, system_prompt: str, pro
             lines.append("- none")
         if r.get("timings"):
             t = r["timings"]
-            lines += ["", f"**Timing:** {r['seconds']} s total, first text after {t['first_text_s']} s; "
+            lines += ["", f"**Timing:** {r['seconds']} s total, GATE step {r.get('gate_s')} s, "
+                          f"first text after {t['first_text_s']} s; "
                           f"LLM rounds {t['llm_s']} s; tool rounds {t['tools_s']} s"]
         lines += ["", "**Answer (tool agent):**", "", r["error"] and f"⚠️ {r['error']}" or r["answer"]]
         if r["old_answer"] is not None:
@@ -804,18 +1082,21 @@ async def main_async(args) -> None:
     mode = "MCP (mcp_server.py over stdio)" if args.mcp else "local (LangChain tools)"
 
     async with (MCPToolbox.connect() if args.mcp else contextlib.nullcontext(LocalToolbox())) as toolbox:
-        print(f"Tool mode: {mode} — tools: {', '.join(_spec_name(s) for s in toolbox.specs)}")
+        llm_tools = [_spec_name(s) for s in toolbox.specs if _spec_name(s) != GATE_TOOL]
+        print(f"Tool mode: {mode} — LLM tools: {', '.join(llm_tools)}")
+        print(f"GATE     : {GATE_TOOL} runs before every question")
         print(f"Prompt   : {prompt_label}")
         print(f"Web      : {args.web}")
         if args.question:
             await ask(args.question, system_prompt, toolbox, args.compare, confirm=not args.no_confirm,
-                      web=args.web, stream=args.stream)
+                      web=args.web, stream=args.stream, use_default_location=not args.no_default_location)
         elif args.test:
             labels, records = [], []
             try:
                 for label, q in TEST_QUESTIONS:
                     records.append(await ask(q, system_prompt, toolbox, args.compare, web=args.web,
-                                             stream=args.stream))
+                                             stream=args.stream,
+                                             use_default_location=not args.no_default_location))
                     labels.append(label)
             except (asyncio.CancelledError, KeyboardInterrupt):
                 print(f"\n⏹️  Stopped after {len(records)} of {len(TEST_QUESTIONS)} questions.")
@@ -831,7 +1112,8 @@ async def main_async(args) -> None:
                     break
                 if question:
                     await ask(question, system_prompt, toolbox, args.compare, confirm=not args.no_confirm,
-                              session=session, web=args.web, stream=args.stream)
+                              session=session, web=args.web, stream=args.stream,
+                              use_default_location=not args.no_default_location)
 
 
 def main():
@@ -844,7 +1126,7 @@ def main():
                         help="Skill file used as the base system prompt (default: SKILL.md)")
     parser.add_argument("--rules", help="Tool-use instructions file appended after the skill")
     parser.add_argument("--no-confirm", action="store_true",
-                        help="Don't ask the farmer to confirm location/crop (--test never asks)")
+                        help="Don't ask the farmer to confirm location/crop/practices (--test never asks)")
     parser.add_argument("--web", choices=("off", "auto", "always"), default="auto",
                         help="Internet search: off, auto (the LLM decides; default) or always")
     parser.add_argument("--stream", action="store_true",

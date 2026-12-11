@@ -3,9 +3,9 @@
 MCP SERVER — agro-context tools
 =============================================================
 
-Exposes the 6 tools from agent_tools.py over the Model Context Protocol:
+Exposes the tools from agent_tools.py over the Model Context Protocol:
   resolve_location, get_weather_forecast, get_historical_weather, get_seasonal_forecast,
-  get_soil_profile
+  get_soil_profile, web_search, get_management_baseline (Contextual GATE baseline)
 
 Run:
   python mcp_server.py                         # stdio (for MCP clients / tool_agent.py --mcp)
@@ -28,7 +28,7 @@ import sys
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
-from agent_tools import TOOL_DESCRIPTIONS, TOOL_FUNCTIONS
+from agent_tools import GATE_TOOL, TOOL_DESCRIPTIONS, TOOL_FUNCTIONS
 
 SERVER_INSTRUCTIONS = (
     "Agricultural context tools. resolve_location turns a place name into coordinates; "
@@ -36,12 +36,17 @@ SERVER_INSTRUCTIONS = (
     "those coordinates. Past weather comes from get_historical_weather, future weather from "
     "get_weather_forecast. "
     "Soil data is detailed in Africa (iSDAsoil, 30 m) and coarser elsewhere (GHR global profiles, "
-    "~10 km, no extractable nutrients)."
+    "~10 km, no extractable nutrients). "
+    "get_management_baseline applies the Contextual GATE framework to a crop and location and returns "
+    "the usual farmer practices (a regional prior to confirm with the farmer before advising)."
 )
 
 # All tools only read public/external data
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False,
                             idempotent_hint=True, open_world_hint=True)
+# The GATE baseline is an LLM answer: read-only, but not guaranteed identical across calls
+READ_ONLY_LLM = ToolAnnotations(read_only_hint=True, destructive_hint=False,
+                                idempotent_hint=False, open_world_hint=True)
 
 
 def _stdout_safe(fn):
@@ -58,7 +63,7 @@ def build_server() -> MCPServer:
                          log_level="WARNING")
     for name, fn in TOOL_FUNCTIONS.items():
         server.add_tool(_stdout_safe(fn), name=name, description=TOOL_DESCRIPTIONS[name],
-                        annotations=READ_ONLY)
+                        annotations=READ_ONLY_LLM if name == GATE_TOOL else READ_ONLY)
     return server
 
 
@@ -87,6 +92,8 @@ async def self_test() -> None:
             ("get_historical_weather", {"latitude": lat, "longitude": lon, "start_date": "2024-07-01",
                                         "end_date": "2024-09-30", "variables": ["precipitation"]}),
             ("get_soil_profile", {"latitude": lat, "longitude": lon, "properties": ["ph", "texture"]}),
+            ("get_management_baseline", {"crop": "Groundnut", "location": loc_data["name"],
+                                         "latitude": lat, "longitude": lon}),
             ("get_weather_forecast", {"latitude": lat, "longitude": lon, "horizon_days": 99}),  # invalid on purpose
         ]
         for name, args in calls:

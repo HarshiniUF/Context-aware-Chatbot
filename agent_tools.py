@@ -1,6 +1,6 @@
 """
 =============================================================
-AGENT TOOLS — single definition of the 6 tools the LLM can call
+AGENT TOOLS — single definition of the agro-context tools
 =============================================================
 
 Each tool is a plain function whose signature (types + Field descriptions)
@@ -9,6 +9,11 @@ Both consumers build from this file, so they always match:
 
   mcp_server.py  → registers them on an MCP server (MCPServer.add_tool)
   tool_agent.py  → binds them to the LLM as LangChain tools (local mode)
+
+get_management_baseline (the Contextual GATE tool) is different: tool_agent.py
+calls it itself before EVERY question instead of offering it to the LLM, so it
+can never be skipped. It is still registered here so the MCP server and other
+apps can reuse it.
 
 All tools return a JSON-serializable dict and never raise on bad data
 (they return {"ok": False, "error": ...} / {"found": False, "error": ...}).
@@ -22,6 +27,7 @@ from zoneinfo import ZoneInfo
 from pydantic import Field
 
 from historical_weather_tool import get_historical_weather as _get_historical_weather
+from gate_tool import get_management_baseline as _get_management_baseline
 from location_resolver import resolve_location as _resolve_location
 from seasonal_forecast_tool import get_seasonal_forecast as _get_seasonal_forecast
 from soil_tool import get_soil_profile as _get_soil_profile
@@ -155,6 +161,24 @@ def web_search(
     return _web_search_many(queries, max_results=max_results, recency_days=recency_days)
 
 
+def get_management_baseline(
+    crop: Annotated[Optional[str], Field(
+        description="Crop or cropping system, e.g. 'Wheat'. Empty if not known.")] = None,
+    location: Annotated[Optional[str], Field(
+        description="Place name, as specific as known, e.g. 'Dang, Lumbini Province, Nepal'.")] = None,
+    latitude: Annotated[Optional[float], Field(ge=-90, le=90, description="Latitude, if known.")] = None,
+    longitude: Annotated[Optional[float], Field(ge=-180, le=180, description="Longitude, if known.")] = None,
+    farmer_details: Annotated[Optional[str], Field(
+        description="What the farmer already said about their own farm (e.g. 'broadcasts seed, hires "
+                    "a tractor'); the baseline is made to agree with it.")] = None,
+    season: Annotated[Optional[str], Field(
+        description="The season the farmer asked about, e.g. 'Kharif' or 'next June'. Empty to use the "
+                    "current or next season for today's date.")] = None,
+) -> dict[str, Any]:
+    return _get_management_baseline(crop, location, latitude=latitude, longitude=longitude,
+                                    farmer_details=farmer_details, season=season)
+
+
 # ─────────────────────────────────────────────────────────────
 # DESCRIPTIONS (what the LLM reads when deciding which tool to call)
 # ─────────────────────────────────────────────────────────────
@@ -168,7 +192,8 @@ TOOL_DESCRIPTIONS = {
         "Daily weather forecast for a location from Open-Meteo: today and up to 16 days ahead. "
         "Variables include rain, rain probability, temperature, reference evapotranspiration (ET0), "
         "humidity, wind, solar radiation and topsoil moisture. Returns daily values, units and a "
-        "per-variable summary. For past days (what the weather was) use get_historical_weather.",
+        "per-variable summary. Covers only the next 16 days; for later periods it has no data. For past "
+        "days (what the weather was) use get_historical_weather.",
     "get_historical_weather":
         "Observed past weather for a location (ERA5 reanalysis via Open-Meteo), any period from 1940 "
         "up to yesterday: rain, temperature, ET0, humidity, wind, solar radiation, topsoil moisture. "
@@ -181,7 +206,10 @@ TOOL_DESCRIPTIONS = {
         "Seasonal outlook from ECMWF SEAS5: monthly rainfall and temperature for the coming months "
         "(up to about 5-6), each compared with the normal climate for that month (percent of normal "
         "rainfall, temperature anomaly, and a wetter/drier/near-normal category). Coarse 1° (~110 km) "
-        "regional outlook. The first call after a new monthly forecast may take about a minute.",
+        "regional outlook. It covers ONLY the current month and about the next 4 months (the result's "
+        "covers_months says which): it says nothing about later months, so do not call it for a season "
+        "that starts after that (e.g. asked in December about June planting). The first call after a "
+        "new monthly forecast may take about a minute.",
     "get_soil_profile":
         "Soil properties for any location, at 0-20 and/or 20-50 cm. The farmer's 'soil type' is the "
         "texture class (e.g. sandy loam, clay). In Africa from iSDAsoil (30 m "
@@ -201,6 +229,13 @@ TOOL_DESCRIPTIONS = {
         "(floods, shortages, policy). Do NOT use it for weather or soil values; the weather, "
         "seasonal and soil tools are the source for those. Not needed for greetings or questions "
         "you can answer well from general agronomy knowledge.",
+    "get_management_baseline":
+        "Contextual GATE baseline: the usual management practices of ordinary farmers for a crop at a "
+        "location (production system, season, land preparation and power source such as own or hired "
+        "tractor, sowing method, water, fertilizer, and other key practices), each with a common "
+        "alternative, the extension advice when it differs, and a confidence level, plus 3-5 short "
+        "assumptions to confirm with the farmer (confirm_with_farmer). It is a regional prior, not facts about one farm: confirm "
+        "it with the farmer before advising. Cached per crop × location for the month.",
 }
 
 TOOL_FUNCTIONS = {
@@ -210,4 +245,8 @@ TOOL_FUNCTIONS = {
     "get_seasonal_forecast": get_seasonal_forecast,
     "get_soil_profile": get_soil_profile,
     "web_search": web_search,
+    "get_management_baseline": get_management_baseline,
 }
+
+# Called by tool_agent.py before every question, never offered to the LLM
+GATE_TOOL = "get_management_baseline"
