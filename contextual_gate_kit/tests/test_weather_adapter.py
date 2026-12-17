@@ -45,15 +45,28 @@ def fake(result):
     return lambda *args, **kwargs: result
 
 
-class FakeHistory:
-    """Daily max/min temperatures; records each call's date range."""
+RAIN_COMPARISON = {  # shape of historical_weather_tool's comparison_to_normal
+    "precipitation": {"actual_mm": 12.4, "normal_mm": 31.0, "percent_of_normal": 40,
+                      "category": "drier than normal"}
+}
 
-    def __init__(self, t_max=30.0, t_min=20.0, missing_dates=()):
+
+class FakeHistory:
+    """Daily max/min temperatures (GDD calls) and a 30-day rain comparison (recent-rain calls).
+    `calls` records the temperature calls only; `rain_calls` the rainfall calls."""
+
+    def __init__(self, t_max=30.0, t_min=20.0, missing_dates=(), rain=None):
         self.t_max, self.t_min = t_max, t_min
         self.missing_dates = set(missing_dates)
+        self.rain = RAIN_COMPARISON if rain is None else rain
         self.calls = []
+        self.rain_calls = []
 
     def __call__(self, lat, lon, start_date, end_date, **kwargs):
+        if kwargs.get("variables") == ["precipitation"]:
+            self.rain_calls.append((start_date, end_date, kwargs))
+            return {"ok": True, "comparison_to_normal": self.rain,
+                    "summary": {"precipitation": {"total": 12.4}}}
         self.calls.append((start_date, end_date, kwargs))
         start = datetime.strptime(start_date, "%Y-%m-%d").date()
         end = datetime.strptime(end_date, "%Y-%m-%d").date()
@@ -154,7 +167,37 @@ class TestWeatherAdapter(unittest.TestCase):
         self.assertIsNone(wx["next_7d_precip_mm"])
         self.assertIsNone(wx["seasonal_summary"])
         self.assertIsNone(wx["accumulated_gdd"])
-        self.assertEqual(set(wx["errors"]), {"next_7d_precip_mm", "seasonal_summary", "accumulated_gdd"})
+        self.assertEqual(set(wx["errors"]),
+                         {"next_7d_precip_mm", "seasonal_summary", "accumulated_gdd", "recent_rain_summary"})
+
+    def test_seasonal_summary_is_labelled_forecast(self) -> None:
+        wx = adapter().get_seasonal_weather(6.84, -2.19)
+        self.assertTrue(wx["seasonal_summary"].startswith("FORECAST for the coming months"))
+
+    def test_recent_rain_vs_normal(self) -> None:
+        history = FakeHistory()
+        wx = adapter(history).get_seasonal_weather(6.84, -2.19)
+        self.assertEqual(
+            wx["recent_rain_summary"],
+            "Last 30 days (11 Nov to 10 Dec, observed): 12 mm, drier than normal (40% of the usual 31 mm).",
+        )
+        start, end, kwargs = history.rain_calls[0]
+        self.assertEqual((start, end), ("2026-11-11", "2026-12-10"))
+        self.assertTrue(kwargs["compare_to_normal"])
+
+    def test_recent_rain_without_normal_uses_total(self) -> None:
+        wx = adapter(FakeHistory(rain={})).get_seasonal_weather(6.84, -2.19)
+        self.assertIn("12 mm (comparison with normal not available)", wx["recent_rain_summary"])
+
+    def test_recent_rain_failure_does_not_crash(self) -> None:
+        def broken(*args, **kwargs):
+            raise RuntimeError("network down")
+
+        wx = WeatherAdapter(forecast_fn=fake(FORECAST_OK), seasonal_fn=fake(SEASONAL_OK),
+                            history_fn=broken, today_fn=lambda: TODAY).get_seasonal_weather(6.84, -2.19)
+        self.assertIsNone(wx["recent_rain_summary"])
+        self.assertIn("recent_rain_summary", wx["errors"])
+        self.assertEqual(wx["next_7d_precip_mm"], 41.3)  # other parts unaffected
 
     def test_summarize_seasonal_empty(self) -> None:
         self.assertIsNone(summarize_seasonal({"ok": True, "months": []}))
@@ -209,6 +252,13 @@ class TestPlantingDateLaterTurn(unittest.TestCase):
         res = self.turn("I planted on 2026-10-01.")
         self.assertEqual(res.gate_state.crop_growth_stage.source, "derived_gdd")
         self.assertEqual(res.gate_state.crop_growth_stage.value, "V6_to_V8_rapid_uptake")
+
+    def test_recent_rain_stored_and_sent_to_llm(self) -> None:
+        res = self.turn("Last month was very dry. Should I apply nitrogen to my maize?")
+        slot = res.gate_state.recent_rain_vs_normal
+        self.assertEqual(slot.source, "weather_tool")
+        self.assertIn("Last 30 days", slot.value)
+        self.assertIn("recent_rain_vs_normal", res.gate_state.to_compact_context()["known"])
 
     def test_weather_not_refetched_when_nothing_changed(self) -> None:
         self.turn("I planted maize on 2026-10-01.")

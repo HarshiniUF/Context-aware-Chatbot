@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from gate.adapters import (
     LLMClientAdapter,
     MarketToolAdapter,
+    PlaceCheckAdapter,
     SoilToolAdapter,
     WeatherToolAdapter,
+    WebSearchToolAdapter,
 )
 from gate.prompts import EXTRACTION_SYSTEM_PROMPT
 from gate.schema import (
@@ -21,8 +23,11 @@ from gate.schema import (
     FarmerProfile,
     FieldProfile,
     GATEState,
+    MAX_QUERY_CHARS,
+    MAX_SEARCH_QUERIES,
     RegionalProfile,
     Slot,
+    TurnExtraction,
     utc_now,
 )
 from gate.store import FarmProfileStore
@@ -105,6 +110,139 @@ def validate_extracted_fields(
     return accepted, rejected
 
 
+# ADDED (web search follow-ups): earlier results older than this are not reused
+EARLIER_WEB_MAX_AGE = timedelta(hours=24)
+
+
+def find_earlier_web_results(
+    conversation: list[dict[str, Any]],
+    decision_type: str,
+    current: dict[str, Any] | None,
+    now: datetime,
+) -> dict[str, Any] | None:
+    """Web results from the latest earlier turn on the SAME topic (walking back from the
+    newest turn and stopping at the first turn with another decision type), at most 24 h
+    old, without pages already in this turn's results. Keeps a follow-up answer ("I own the
+    plot, small budget") consistent with figures found for the original question."""
+    seen = {r.get("url") for r in (current or {}).get("results", [])}
+    for turn in reversed(conversation):
+        if turn.get("decision_type") != decision_type:
+            return None
+        web = turn.get("web_search")
+        if not web or not web.get("results"):
+            continue
+        try:
+            searched_at = datetime.fromisoformat(web.get("searched_at") or turn["created_at"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if searched_at.tzinfo is None:
+            searched_at = searched_at.replace(tzinfo=timezone.utc)
+        if now - searched_at > EARLIER_WEB_MAX_AGE:
+            return None
+        results = [r for r in web["results"] if r.get("url") not in seen]
+        if not results:
+            return None
+        return {**web, "results": results, "searched_at": searched_at.isoformat(),
+                "for_question": web.get("for_question") or turn.get("user_message")}
+    return None
+
+
+# ---------------------------------------------------------------------------
+# ADDED (web search): which queries to run this turn
+# ---------------------------------------------------------------------------
+
+DEFAULT_MARKET_RECENCY_DAYS = 30
+DEFAULT_GUIDANCE_RECENCY_DAYS = 365
+
+# Topic words for the fallback query when the LLM gave no query
+TOPIC_QUERY_WORDS: dict[str, str] = {
+    "nutrient_management": "fertilizer recommendation",
+    "irrigation_scheduling": "irrigation advice",
+    "planting_decision": "sowing guidance and varieties",
+    "pest_management": "pest and disease control",
+    "technology_adoption": "farm technology adoption",
+    "general_agronomy": "crop management advice",
+    "market_and_policy": "market price",
+}
+
+_QUESTION_START = re.compile(
+    r"^\W*(how|what|which|when|where|why|who|should|shall|can|could|would|will|is|are|do|does|"
+    r"did|may|tell me|advise|suggest|recommend|explain|help)\b",
+    re.IGNORECASE,
+)
+_QUESTION_ANYWHERE = re.compile(
+    r"\b(should i|can i|could i|do i|how (?:do|can|should|to|much|many|long)|what (?:is|are|should|to)|"
+    r"is there|are there|tell me|advise me|please advise|suggest|recommend)\b",
+    re.IGNORECASE,
+)
+
+
+def asks_question(message: str) -> bool:
+    """True if the message asks something (a "?" or question wording), even a repeat of an
+    earlier question; False for a message that only gives facts ("I own this plot")."""
+    return bool(message) and (
+        "?" in message or bool(_QUESTION_START.match(message)) or bool(_QUESTION_ANYWHERE.search(message))
+    )
+
+
+def plan_web_search(
+    extraction: TurnExtraction,
+    state: GATEState,
+    now: datetime,
+    user_message: str = "",
+    has_earlier_results: bool = False,
+) -> tuple[list[str], int | None]:
+    """Queries to run this turn and their recency (([], None) = no search).
+
+    CHANGED: search on EVERY question, even a repeated one. The only turn that does not
+    search is a message that only gives facts (an answer to the assistant's follow-up
+    questions) when results for the same topic from the last 24 h are stored in the
+    conversation; those are reused instead. A search also runs whenever the LLM asks for
+    one, and always for market_and_policy.
+
+    Queries come from the LLM; if it gave none, "<crop> <topic> <place> <month year>" is
+    built from the saved field. Queries are cleaned: at most 4, at most 200 characters,
+    and the farmer and field IDs are removed so no personal identifier leaves the system."""
+    needs = (
+        extraction.needs_web_search
+        or extraction.decision_type == "market_and_policy"
+        or asks_question(user_message)
+        or not has_earlier_results
+    )
+    if not needs:
+        return [], None
+
+    # longest first, so "ama__plot1" is removed before "ama"; whole words only
+    private = sorted((x for x in (state.field_id, state.farmer_id) if x and len(x) >= 3),
+                     key=len, reverse=True)
+    queries: list[str] = []
+    for q in extraction.search_queries:
+        q = " ".join(str(q).split())
+        for token in private:
+            q = re.sub(rf"\b{re.escape(token)}\b", " ", q, flags=re.IGNORECASE)
+        q = " ".join(q.split())[:MAX_QUERY_CHARS].strip()
+        if q and q.lower() not in (x.lower() for x in queries):
+            queries.append(q)
+    queries = queries[:MAX_SEARCH_QUERIES]
+
+    if not queries:  # fallback built only from saved, non-personal field data
+        crop = state.crop_species.value if state.crop_species.is_fresh(now) else None
+        place = state.location_name or (
+            None if state.region_id.startswith("grid_") else state.region_id.replace("_", " ")
+        )
+        topic = TOPIC_QUERY_WORDS.get(extraction.decision_type, "crop management advice")
+        queries = [" ".join(x for x in (crop, topic, place, now.strftime("%B %Y")) if x)]
+
+    recency = extraction.search_recency_days
+    if recency is not None:
+        recency = max(1, min(int(recency), 3650))
+    elif extraction.decision_type == "market_and_policy":
+        recency = DEFAULT_MARKET_RECENCY_DAYS
+    else:
+        recency = DEFAULT_GUIDANCE_RECENCY_DAYS
+    return queries, recency
+
+
 def hydrate_turn(
     *,
     farmer_id: str,
@@ -119,6 +257,10 @@ def hydrate_turn(
     llm_client: LLMClientAdapter,
     market_tool: MarketToolAdapter | None = None,
     conversation: list[dict[str, Any]] | None = None,
+    web_tool: WebSearchToolAdapter | None = None,  # ADDED (web search)
+    location_name: str | None = None,  # ADDED (web search): the field's place name
+    place_checker: PlaceCheckAdapter | None = None,  # ADDED (place check); None = off
+    check_place: bool = True,  # ADDED: False when the farmer confirmed it is this field
 ) -> tuple[DecisionType, GATEState, RegionalProfile, FarmerProfile, FieldProfile]:
     """Deterministically hydrate GATEState from 3-tier DB, chat extraction, and external tools."""
     now = utc_now()
@@ -133,14 +275,38 @@ def hydrate_turn(
         lat=lat,
         lon=lon,
     )
+    # ADDED (web search): remember the field's place name (saved with the field)
+    if location_name:
+        field.location_name = location_name
     state = store.merge_to_gate_state(region, farmer, field)
+    state.location_name = field.location_name
 
     # 2. Pass 1: Classify decision type & passively extract newly stated user facts
     # CHANGED (bug 2 fix): the recent conversation is passed along, so a message that only
     # answers the assistant's follow-up questions keeps the previous decision type.
     extraction = llm_client.extract_turn(
-        EXTRACTION_SYSTEM_PROMPT, user_message, conversation=conversation or []
+        EXTRACTION_SYSTEM_PROMPT,
+        user_message,
+        conversation=conversation or [],
+        # ADDED (web search): so search queries use the field's saved place and crop
+        field_context={
+            "location_name": state.location_name,
+            "crop_on_record": state.crop_species.value if state.crop_species.is_fresh(now) else None,
+        },
     )
+    # ADDED (place check): if the farmer names a place for their farm that is not this
+    # field, stop here: no facts are saved to this field and no tools are called, because
+    # its soil and weather belong to another place. The orchestrator then asks the farmer.
+    mentioned = (extraction.farm_location_mentioned or "").strip()
+    if place_checker is not None and check_place and mentioned:
+        try:
+            check = place_checker.check(mentioned, field.lat, field.lon, location_name=field.location_name)
+        except Exception as e:  # adapters should not raise; an unknown result never blocks
+            check = {"mentioned": mentioned, "status": "unknown", "reason": str(e)}
+        state.place_check = {**check, "field_lat": field.lat, "field_lon": field.lon}
+        if check.get("status") == "different":
+            return extraction.decision_type, state, region, farmer, field
+
     if extraction.decision_horizon:
         state.decision_horizon = Slot.populated(
             extraction.decision_horizon, source="user_chat", ttl_days=7, updated_at=now
@@ -199,6 +365,7 @@ def hydrate_turn(
     if (
         not state.seasonal_outlook.is_fresh(now)
         or not state.short_term_rain_mm.is_fresh(now)
+        or not state.recent_rain_vs_normal.is_fresh(now)  # ADDED
         or (planting_val is not None and not state.accumulated_gdd.is_fresh(now))
         or planting_changed
     ):
@@ -208,6 +375,10 @@ def hydrate_turn(
         )
         state.short_term_rain_mm = Slot.populated(
             wx.get("next_7d_precip_mm"), source="weather_tool", ttl_days=1, updated_at=now
+        )
+        # ADDED: observed rain over the last 30 days vs normal
+        state.recent_rain_vs_normal = Slot.populated(
+            wx.get("recent_rain_summary"), source="weather_tool", ttl_days=1, updated_at=now
         )
         if wx.get("accumulated_gdd") is not None:
             state.accumulated_gdd = Slot.populated(
@@ -232,5 +403,24 @@ def hydrate_turn(
         state.local_input_prices = Slot.populated(
             prices, source="market_tool", ttl_days=14, updated_at=now
         )
+
+    # 7. ADDED (web search): current information from the internet, only when needed.
+    # Turn-scoped (state.web_search is not a slot and is never saved): prices and news
+    # change too fast to cache in the farm profile; the search tool has its own cache.
+    if web_tool is not None:
+        has_earlier = (
+            find_earlier_web_results(conversation or [], extraction.decision_type, None, now) is not None
+        )
+        queries, recency = plan_web_search(
+            extraction, state, now, user_message=user_message, has_earlier_results=has_earlier
+        )
+        if queries:
+            try:
+                state.web_search = web_tool.search(queries, recency_days=recency)
+            except Exception as e:  # adapters should not raise, but never break the turn
+                logger.warning("Web search failed: %s", e)
+                state.web_search = {"ok": False, "queries": queries, "results": [], "error": str(e)}
+            state.web_search["recency_days"] = recency
+            state.web_search["searched_at"] = now.isoformat()
 
     return extraction.decision_type, state, region, farmer, field

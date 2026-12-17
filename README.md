@@ -9,6 +9,32 @@ specific recommendations, not a data report.
 
 ## 1. Chatbots in This Repo
 
+| Chatbot | Script | Approach |
+|---|---|---|
+| A | `simple_context_chatbot.py` | Baseline: location + crop + date only, no data |
+| B | `wsp_unified_forecast.py` | Fixed pipeline: fetch all weather + soil into one prompt |
+| C | `tool_agent.py` | Tool-calling agent: the LLM picks the tools |
+| D | `gate_chat.py` | Contextual GATE kit: gatekeeper, safety rules, farmer memory |
+
+`compare_approaches.py` runs the same questions through all four and writes a report
+to `test_results/` (see below).
+
+### `gate_chat.py` — Contextual GATE chatbot
+Every message goes through `GateOrchestrator.handle_turn()` in
+`contextual_gate_kit/gate/`: load the farmer/field profile → LLM extracts facts → soil
+and weather tools (only when missing or expired) → gatekeeper (tailored answer, or
+options + at most 2 questions) → cross-domain safety rules → LLM writes the answer →
+new facts are saved. Profiles live in a local SQLite file (`farm_profiles.db`,
+gitignored). Design of the kit: [`contextual_gate_kit/README.md`](./contextual_gate_kit/README.md).
+
+```bash
+python gate_chat.py                                   # interactive chat
+python gate_chat.py --farmer ama --field north --place "Techiman, Ghana"
+python gate_chat.py -q "Should I put fertilizer on my maize this week?"
+python gate_chat.py --debug                           # show mode, rules, missing facts
+python -m unittest discover -s contextual_gate_kit/tests -v
+```
+
 ### `tool_agent.py` — Tool-calling agent (Docker default)
 The LLM decides which tools to call for each question: location lookup, daily weather
 forecast, past weather, seasonal outlook, soil and internet search (all defined in
@@ -55,6 +81,17 @@ compare against the full context-driven answers.
 python simple_context_chatbot.py
 ```
 
+### `compare_approaches.py` — Side-by-side evaluation
+Runs the same questions through A–D one after the other (same forecasts, same LLM) and
+writes `test_results/comparison_<timestamp>.md` (answers, timings, word counts, tools,
+GATE decisions, blank 0–2 scoring sheet) and a `.json` with the raw records.
+
+```bash
+python compare_approaches.py                    # all 10 questions, all approaches (~40 min)
+python compare_approaches.py --only 1,6,9       # some questions
+python compare_approaches.py --approaches C,D   # some approaches
+```
+
 ---
 
 ## 2. Core Design Principle: Context Shapes, Never Cites
@@ -85,12 +122,8 @@ If you're modifying the prompt, the two enforcement points are:
   other date, provider calls are skipped and the LLM reasons from soil + farmer context
   only (no live forecast data exists for a future/past date anyway).
 
-Full details: [`DOCS_DATE_POLICY.md`](./DOCS_DATE_POLICY.md).
-
 Crop and date are both extracted via LLM (`extract_crop_and_date_json()` in
-`wsp_config.py`), with regex fallback if the LLM call fails. Details:
-[`CROP_EXTRACTION_UPGRADE.md`](./CROP_EXTRACTION_UPGRADE.md),
-[`LLM_EXTRACTION_FINAL_SUMMARY.md`](./LLM_EXTRACTION_FINAL_SUMMARY.md).
+`wsp_config.py`), with regex fallback if the LLM call fails.
 
 ---
 
@@ -106,7 +139,7 @@ Crop and date are both extracted via LLM (`extract_crop_and_date_json()` in
 | Internet search (agent tool) | Tavily (needs key); `ddgs` (Bing/DuckDuckGo, no key) as fallback | Prices, pests and diseases, varieties, programs and subsidies, local guidance, news | `web_search_tool.py` |
 
 **Note:** `DAILY_FORECAST_WSP` and `SEASONAL_FORECAST_WSP` in `wsp_config.py` also list
-`chirps`, `noaacpc`, `iri` as options — these prototype modules live in `other_wsp/`, not
+`chirps`, `noaacpc`, `iri` as options — these prototype modules live in `other_WSP/`, not
 the project root, so they won't import as-is. Only `openmeteo` (daily) and `ecmwf`
 (seasonal) are wired up and runnable in this directory.
 
@@ -189,17 +222,27 @@ wsp3_ecmwf.py              ← ECMWF open-data + CDS seasonal fetchers
 wsp_soil_isda.py           ← iSDAsoil API client, texture classification, risk interpretation
 wsp_soil_integration.py    ← formats soil data into prompt-ready variables
 tool_agent.py              ← tool-calling agent (the LLM picks the tools; --web, --mcp, --test)
+gate_chat.py               ← chatbot routed through the Contextual GATE kit
+contextual_gate_kit/       ← GATE middleware (gate/) and its unit tests (tests/)
+compare_approaches.py      ← runs the same questions through all four chatbots
+SKILL.md                   ← Contextual GATE skill: system prompt of tool_agent.py
+gate_tool.py               ← management-baseline step (SKILL.md sections I–II)
 agent_tools.py             ← the 6 agent tools: names, input schemas, descriptions
+location_resolver.py       ← place name → coordinates
+weather_forecast_tool.py   ← daily weather forecast agent tool
+historical_weather_tool.py ← past weather agent tool
 mcp_server.py              ← serves the agent tools over MCP (stdio)
 soil_tool.py               ← get_soil_profile agent tool: iSDAsoil, eGHR global fallback
 web_search_tool.py         ← web_search agent tool: Tavily, ddgs fallback
 seasonal_forecast_tool.py  ← get_seasonal_forecast agent tool: ECMWF SEAS5, 90 s download limit
 soil/, eGHR/               ← local eGHR soil data (gitignored, see Setup)
-other_wsp/                 ← parked prototypes (CHIRPS, NOAA CPC, IRI) — not wired into root
+other_WSP/                 ← research: other weather providers (CHIRPS, NOAA CPC, IRI) and
+                             DSSAT .WTH weather-file generators (wsp1–5_dynamic.py) with sample
+                             .WTH / soil JSON outputs — not wired into root
+Prompts/                   ← earlier prompt drafts (research history)
+test_results/              ← test and comparison reports (generated, gitignored)
 requirements.txt           ← dependencies (see file for per-provider install notes)
-DOCS_DATE_POLICY.md        ← date-anchoring and provider-fetch logic
-CROP_EXTRACTION_UPGRADE.md ← LLM-based crop detection design notes
-LLM_EXTRACTION_FINAL_SUMMARY.md ← extraction system implementation summary
+Dockerfile                 ← container image (default entry point: tool_agent.py)
 ```
 
 ---

@@ -42,17 +42,40 @@ class MarketToolAdapter(Protocol):
         ...
 
 
+class WebSearchToolAdapter(Protocol):
+    """ADDED (web search): internet search for current, local information."""
+
+    def search(self, queries: list[str], recency_days: int | None = None) -> dict[str, Any]:
+        """Return {ok, queries, provider, results: [{title, url, source, published, content,
+        query}], error}. Must never raise."""
+        ...
+
+
+class PlaceCheckAdapter(Protocol):
+    """ADDED (place check): is the place the farmer named the same as the saved field?"""
+
+    def check(
+        self, mentioned: str, lat: float, lon: float, location_name: str | None = None
+    ) -> dict[str, Any]:
+        """Return {mentioned, status: "same"|"different"|"unknown", resolved_name,
+        distance_km, reason}. Must never raise; "unknown" never blocks a turn."""
+        ...
+
+
 class LLMClientAdapter(Protocol):
     def extract_turn(
         self,
         system_prompt: str,
         user_message: str,
         conversation: list[dict[str, Any]] | None = None,
+        field_context: dict[str, Any] | None = None,
     ) -> TurnExtraction:
         """Pass 1: Structured JSON extraction of decision_type and newly stated facts.
 
         CHANGED (bug 2 fix): `conversation` holds the recent turns for this farmer x field
-        (oldest first, keys: decision_type, mode, user_message, reply)."""
+        (oldest first, keys: decision_type, mode, user_message, reply).
+        ADDED (web search): `field_context` holds the field's saved location name and crop on
+        record, so search queries use the field's place."""
         ...
 
     def generate_advisory(self, system_prompt: str, user_payload: str) -> str:
@@ -101,6 +124,8 @@ class MockWeatherTool:
             "seasonal_summary": "Above-normal rainfall expected over next 30 days; warm nights.",
             "next_7d_precip_mm": self.next_7d_precip_mm,
             "accumulated_gdd": self.accumulated_gdd if planting_date else None,
+            # ADDED: observed past rain (see WeatherAdapter._recent_rain)
+            "recent_rain_summary": "Last 30 days (observed): 55 mm, near normal (95% of the usual 58 mm).",
         }
 
 
@@ -119,6 +144,58 @@ class MockMarketTool:
         }
 
 
+class MockWebSearchTool:
+    """ADDED (web search): offline web search stub that records the queries it got."""
+
+    def __init__(self, results: list[dict[str, Any]] | None = None, fail: bool = False):
+        self.calls: list[tuple[list[str], int | None]] = []
+        self.fail = fail
+        self.results = results if results is not None else [
+            {
+                "title": "Maize prices this month",
+                "url": "https://www.example-ministry.go.ke/prices",
+                "published": None,
+                "content": "Mock page: maize wholesale price about KES 4,000 per 90 kg bag.",
+            }
+        ]
+
+    def search(self, queries: list[str], recency_days: int | None = None) -> dict[str, Any]:
+        self.calls.append((list(queries), recency_days))
+        if self.fail:
+            return {"ok": False, "queries": list(queries), "results": [], "error": "mock failure"}
+        return normalize_web_results(
+            {"ok": True, "provider": "mock", "queries": list(queries),
+             "results": [{"query": queries[0], **r} for r in self.results]}
+        )
+
+
+class MockPlaceChecker:
+    """ADDED (place check): offline stub comparing names only: "same" if the first part of
+    the named place appears in the field's saved place name, "unknown" if the field has no
+    saved name, else "different"."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def check(self, mentioned: str, lat: float, lon: float, location_name: str | None = None) -> dict[str, Any]:
+        self.calls.append(mentioned)
+        town = mentioned.split(",")[0].strip().lower()
+        if not location_name:
+            status = "unknown"
+        else:
+            status = "same" if town in location_name.lower() else "different"
+        return {
+            "mentioned": mentioned,
+            "status": status,
+            "resolved_name": mentioned,
+            "distance_km": 5000 if status == "different" else 0,
+            "reason": "mock",
+        }
+
+
+MARKET_KEYWORDS = ("price", "msp", "sell", "market", "scheme", "subsid", "government help")
+
+
 class RuleBasedMockLLM:
     """Deterministic local LLM stub so the package & tests run with zero API keys.
 
@@ -131,10 +208,13 @@ class RuleBasedMockLLM:
         system_prompt: str,
         user_message: str,
         conversation: list[dict[str, Any]] | None = None,
+        field_context: dict[str, Any] | None = None,
     ) -> TurnExtraction:
         msg = user_message.lower()
         decision_type = "general_agronomy"
-        if any(k in msg for k in ("nitrogen", "fertiliz", "urea", "side-dress", "nutrient", "compost")):
+        if any(k in msg for k in MARKET_KEYWORDS):  # ADDED (web search)
+            decision_type = "market_and_policy"
+        elif any(k in msg for k in ("nitrogen", "fertiliz", "urea", "side-dress", "nutrient", "compost")):
             decision_type = "nutrient_management"
         elif any(k in msg for k in ("irrigat", "water", "drip", "drought")):
             decision_type = "irrigation_scheduling"
@@ -181,14 +261,29 @@ class RuleBasedMockLLM:
         if last and last[0].get("mode") == "stratify_and_elicit" and "?" not in msg:
             decision_type = last[0]["decision_type"]
 
+        # ADDED (place check): "my farm is in <Place>." (simple pattern for offline tests)
+        place_match = re.search(r"my farm is in ([^.?!]+)", user_message, flags=re.IGNORECASE)
+
         date_match = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", msg)
         if date_match:
             extracted["planting_date"] = date_match.group(1)
+
+        # ADDED (web search): market questions search "<crop> price <saved location>"
+        # (only when the crop is known; otherwise the gate asks for it first)
+        queries: list[str] = []
+        ctx = field_context or {}
+        crop = extracted.get("crop_species") or ctx.get("crop_on_record")
+        if decision_type == "market_and_policy" and crop:
+            queries = [" ".join(x for x in (crop, "price", ctx.get("location_name")) if x)]
 
         return TurnExtraction(
             decision_type=decision_type,
             decision_horizon="operational" if "this week" in msg or "today" in msg else "tactical",
             extracted_fields=extracted,
+            needs_web_search=bool(queries),
+            search_queries=queries,
+            search_recency_days=30 if queries else None,
+            farm_location_mentioned=place_match.group(1).strip() if place_match else None,
         )
 
     def generate_advisory(self, system_prompt: str, user_payload: str) -> str:
@@ -362,7 +457,8 @@ def summarize_seasonal(seasonal: dict[str, Any]) -> str | None:
         pct = rain.get("percent_of_normal")
         rain_text = f"rain {rain.get('category')}" + (f" ({pct}% of normal)" if pct is not None else "")
         parts.append(f"{m.get('month_name')}: {rain_text}, temperature {temp.get('category')}")
-    summary = "; ".join(parts)
+    # CHANGED: labelled as a FORECAST so the LLM does not report it as past weather
+    summary = "FORECAST for the coming months (not observed): " + "; ".join(parts)
     total = seasonal.get("season_total") or {}
     if total.get("category"):
         summary += f". Season rainfall overall: {total['category']}"
@@ -377,6 +473,8 @@ class WeatherAdapter:
     - accumulated_gdd:   historical_weather_tool.get_historical_weather, daily max/min
                          temperature from planting_date to yesterday (only when
                          planting_date is known)
+    - recent_rain_summary (ADDED): historical_weather_tool, observed rain over the last
+                         30 days vs the 1991-2020 normal
 
     Never raises: a failed part comes back as None (its slot stays unknown) and the
     reason is listed in "errors".
@@ -411,6 +509,7 @@ class WeatherAdapter:
         rain = self._next_7d_rain(lat, lon, errors)
         seasonal = self._seasonal_summary(lat, lon, errors)
         gdd, gdd_info = self._accumulated_gdd(lat, lon, planting_date, errors)
+        recent = self._recent_rain(lat, lon, errors)
         if errors:
             logger.warning("Weather data incomplete at (%s, %s): %s", lat, lon, errors)
         return {
@@ -418,8 +517,43 @@ class WeatherAdapter:
             "next_7d_precip_mm": rain,
             "accumulated_gdd": gdd,
             "gdd_info": gdd_info,
+            "recent_rain_summary": recent,
             "errors": errors,
         }
+
+    # -- ADDED: observed rain over the last 30 days vs normal ---------------
+    RECENT_RAIN_DAYS = 30
+
+    def _recent_rain(self, lat: float, lon: float, errors: dict[str, str]) -> str | None:
+        """One line from historical_weather_tool: last 30 days' rain vs the 1991-2020 normal,
+        so the LLM can confirm or correct what the farmer says about past weather."""
+        today = self._today_fn()
+        start = today - timedelta(days=self.RECENT_RAIN_DAYS)
+        end = today - timedelta(days=1)
+        try:
+            fn = self._history_fn or _load_project_function("historical_weather_tool", "get_historical_weather")
+            result = fn(
+                lat, lon, start.isoformat(), end.isoformat(),
+                variables=["precipitation"], compare_to_normal=True,
+            )
+        except Exception as e:
+            errors["recent_rain_summary"] = f"historical weather tool failed: {e}"
+            return None
+        if not result.get("ok"):
+            errors["recent_rain_summary"] = str(result.get("error"))
+            return None
+        period = f"Last {self.RECENT_RAIN_DAYS} days ({start:%d %b} to {end:%d %b}, observed)"
+        rain = ((result.get("comparison_to_normal") or {}).get("precipitation")) or {}
+        if rain.get("actual_mm") is not None:
+            pct = rain.get("percent_of_normal")
+            versus = (f"{rain.get('category')} ({pct}% of the usual {rain.get('normal_mm'):.0f} mm)"
+                      if pct is not None else str(rain.get("category")))
+            return f"{period}: {rain['actual_mm']:.0f} mm, {versus}."
+        total = ((result.get("summary") or {}).get("precipitation") or {}).get("total")
+        if total is None:
+            errors["recent_rain_summary"] = "no rainfall data for the last 30 days"
+            return None
+        return f"{period}: {total:.0f} mm (comparison with normal not available)."
 
     # -- 7-day rain ---------------------------------------------------------
     def _next_7d_rain(self, lat: float, lon: float, errors: dict[str, str]) -> float | None:
@@ -527,6 +661,235 @@ class WeatherAdapter:
         return round(total, 1), info
 
 
+# ---------------------------------------------------------------------------
+# ADDED (web search): thin wrapper around the project's web_search_tool
+# ---------------------------------------------------------------------------
+
+WEB_CONTENT_CHARS = 700  # per result, keeps the Pass-2 prompt small
+WEB_MAX_RESULTS_TOTAL = 10
+
+
+def _source_domain(url: str | None) -> str | None:
+    from urllib.parse import urlparse
+
+    if not url:
+        return None
+    host = urlparse(url).netloc.lower()
+    return host[4:] if host.startswith("www.") else host or None
+
+
+def normalize_web_results(raw: dict[str, Any]) -> dict[str, Any]:
+    """Keep only what Pass 2 needs: title, url, source domain, date, short content."""
+    if not raw or not raw.get("ok"):
+        return {
+            "ok": False,
+            "queries": list((raw or {}).get("queries") or []),
+            "results": [],
+            "error": (raw or {}).get("error") or "web search failed",
+        }
+    results = []
+    for r in (raw.get("results") or [])[:WEB_MAX_RESULTS_TOTAL]:
+        content = (r.get("content") or "").strip()
+        if len(content) > WEB_CONTENT_CHARS:
+            content = content[:WEB_CONTENT_CHARS].rsplit(" ", 1)[0] + " ..."
+        results.append({
+            "title": r.get("title"),
+            "url": r.get("url"),
+            "source": _source_domain(r.get("url")),
+            "published": r.get("published"),
+            "content": content,
+            "query": r.get("query"),
+        })
+    return {
+        "ok": bool(results),
+        "provider": raw.get("provider"),
+        "queries": list(raw.get("queries") or []),
+        "results": results,
+        "error": None if results else "no results",
+    }
+
+
+class WebSearchAdapter:
+    """Thin wrapper around the project's web_search_tool.web_search_many (Tavily if a key
+    is set, else DuckDuckGo; up to 4 queries in parallel; results cached by the tool).
+    Never raises: a failure comes back as ok=False with the error, and the answer says
+    nothing was found."""
+
+    def __init__(
+        self,
+        search_fn: Callable[..., dict[str, Any]] | None = None,
+        max_results: int = 4,
+    ):
+        self._search_fn = search_fn
+        self.max_results = max_results
+
+    def search(self, queries: list[str], recency_days: int | None = None) -> dict[str, Any]:
+        queries = [q.strip() for q in queries if q and q.strip()]
+        if not queries:
+            return {"ok": False, "queries": [], "results": [], "error": "no queries"}
+        try:
+            if self._search_fn is None:
+                self._search_fn = _load_project_function("web_search_tool", "web_search_many")
+            raw = self._search_fn(queries, max_results=self.max_results, recency_days=recency_days)
+        except Exception as e:
+            logger.warning("Web search failed: %s", e)
+            return {"ok": False, "queries": queries, "results": [],
+                    "error": f"{type(e).__name__}: {str(e)[:200]}"}
+        out = normalize_web_results(raw)
+        out["queries"] = out["queries"] or queries
+        return out
+
+
+# ---------------------------------------------------------------------------
+# ADDED (place check): thin wrapper around the project's location_resolver
+# ---------------------------------------------------------------------------
+
+
+def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    import math
+
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = p2 - p1, math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 6371.0 * 2 * math.asin(math.sqrt(min(1.0, a)))
+
+
+def _same_name(a: str | None, b: str | None) -> bool:
+    norm = lambda x: re.sub(r"[^a-z0-9]", "", (x or "").lower())  # noqa: E731
+    return bool(a and b) and norm(a) == norm(b)
+
+
+AREA_PRECISIONS = {"state/province", "region", "administrative area"}
+DIRECTION_WORDS = re.compile(
+    # compound directions first, so "North-East" is removed whole (not just "North")
+    r"\b(north-?east(?:ern)?|north-?west(?:ern)?|south-?east(?:ern)?|south-?west(?:ern)?|"
+    r"eastern|western|northern|southern|central|east|west|north|south|upper|lower|near|around)\b",
+    re.IGNORECASE,
+)
+
+
+def place_lookup_variants(mentioned: str) -> list[str]:
+    """'Eastern Uttar Pradesh, India' -> [as given, 'Uttar Pradesh, India', 'India'].
+    GeoNames knows no 'eastern X', so direction words are dropped, then larger areas tried."""
+    parts = [p.strip() for p in mentioned.split(",") if p.strip()]
+    variants = [", ".join(parts)]
+    if parts:
+        first = " ".join(DIRECTION_WORDS.sub(" ", parts[0]).split())
+        if first and first.lower() != parts[0].lower():
+            variants.append(", ".join([first] + parts[1:]))
+        for i in range(1, len(parts)):  # larger areas: "State, Country", then "Country"
+            variants.append(", ".join(parts[i:]))
+    return list(dict.fromkeys(v for v in variants if v))
+
+
+class PlaceChecker:
+    """Compares the place a farmer names for their farm with the saved field.
+
+    The named place is looked up with location_resolver.resolve_location (GeoNames):
+    - another country than the saved field                  -> different
+    - a country (same as the field's)                       -> same
+    - a state/province: same state as the field             -> same; other state -> different
+      (if the field's state is unknown: within `area_km`    -> same)
+    - a town/district: within `town_km` of the field        -> same, else different
+      (any of several same-named candidates within reach counts as same)
+    - not found / service error                              -> unknown (never blocks)
+    The field's country and state come from resolving its saved place name (cached)."""
+
+    def __init__(
+        self,
+        resolve_fn: Callable[..., dict[str, Any]] | None = None,
+        town_km: float = 75.0,
+        area_km: float = 400.0,
+        country_km: float = 2000.0,
+    ):
+        self._resolve_fn = resolve_fn
+        self.town_km, self.area_km, self.country_km = town_km, area_km, country_km
+        self._field_cache: dict[str, tuple[str | None, str | None]] = {}
+
+    def _resolve(self, place: str) -> dict[str, Any]:
+        if self._resolve_fn is None:
+            self._resolve_fn = _load_project_function("location_resolver", "resolve_location")
+        return self._resolve_fn(place)
+
+    def _field_area(self, location_name: str | None) -> tuple[str | None, str | None]:
+        """(country, state) of the saved field, from its place name; (None, None) if unknown."""
+        if not location_name:
+            return None, None
+        if location_name not in self._field_cache:
+            try:
+                r = self._resolve(location_name)
+                ok = r.get("found") and r.get("match") != "coordinates"
+                self._field_cache[location_name] = (
+                    (r.get("country"), r.get("admin1")) if ok else (None, None)
+                )
+            except Exception:
+                return None, None  # not cached: try again next time
+        return self._field_cache[location_name]
+
+    def check(
+        self, mentioned: str, lat: float, lon: float, location_name: str | None = None
+    ) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "mentioned": mentioned, "status": "unknown", "resolved_name": None,
+            "distance_km": None, "reason": None,
+        }
+        r: dict[str, Any] = {}
+        for variant in place_lookup_variants(mentioned):
+            try:
+                r = self._resolve(variant)
+            except Exception as e:
+                out["reason"] = f"lookup failed: {type(e).__name__}"
+                return out
+            if r.get("found") and r.get("match") != "coordinates":
+                if variant != mentioned:
+                    out["looked_up_as"] = variant
+                break
+        else:
+            out["reason"] = r.get("error") or "place not found"
+            return out
+
+        def verdict(status: str, reason: str) -> dict[str, Any]:
+            out.update(status=status, reason=reason)
+            return out
+
+        out["resolved_name"] = r.get("name")
+        dist = _haversine_km(lat, lon, r["latitude"], r["longitude"])
+        out["distance_km"] = round(dist)
+        precision = r.get("precision")
+        f_country, f_state = self._field_area(location_name)
+
+        is_area = precision == "country" or precision in AREA_PRECISIONS
+        if not is_area:
+            # town, district or other named place: any same-named candidate within reach counts
+            candidates = r.get("candidates") or [r]
+            dist = min(_haversine_km(lat, lon, c["latitude"], c["longitude"]) for c in candidates)
+            out["distance_km"] = round(dist)
+            if dist <= self.town_km:
+                return verdict("same", "near the saved field")
+
+        if f_country and r.get("country") and not _same_name(f_country, r.get("country")):
+            return verdict("different", f"another country ({r.get('country')}, field in {f_country})")
+        if precision == "country":
+            if f_country:
+                return verdict("same", "same country")
+            return verdict("different" if dist > self.country_km else "unknown", "country only")
+        if precision in AREA_PRECISIONS:
+            if f_state and r.get("admin1"):
+                same = _same_name(f_state, r.get("admin1"))
+                return verdict("same" if same else "different",
+                               "same state" if same else f"another state ({r.get('admin1')}, field in {f_state})")
+            return verdict("same" if dist <= self.area_km else "different", "area distance")
+        return verdict("different", f"about {round(dist)} km from the saved field")
+
+
+def _format_field_context(field_context: dict[str, Any] | None) -> str:
+    ctx = field_context or {}
+    return (
+        f"Field location (saved): {ctx.get('location_name') or 'unknown'}\n"
+        f"Crop on record: {ctx.get('crop_on_record') or 'unknown'}"
+    )
+
+
 def _format_conversation(conversation: list[dict[str, Any]] | None, max_reply_chars: int = 600) -> str:
     if not conversation:
         return "(no earlier turns)"
@@ -584,10 +947,12 @@ class NaviGatorLLM:
         system_prompt: str,
         user_message: str,
         conversation: list[dict[str, Any]] | None = None,
+        field_context: dict[str, Any] | None = None,
     ) -> TurnExtraction:
         previous_type = conversation[-1]["decision_type"] if conversation else None
         human = (
             f"Today's date: {self._today_fn().isoformat()}\n\n"
+            f"{_format_field_context(field_context)}\n\n"  # ADDED (web search)
             f"Recent conversation (oldest first):\n{_format_conversation(conversation)}\n\n"
             f"Previous decision_type: {previous_type or 'none'}\n\n"
             f"CURRENT message from the farmer:\n{user_message}"

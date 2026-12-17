@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
+from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
 from gate.schema import FarmerProfile, FieldProfile, GATEState, RegionalProfile, Slot, utc_now
 
@@ -31,6 +34,7 @@ FIELD_LEVEL_SLOTS = {
     "seasonal_outlook",
     "short_term_rain_mm",
     "accumulated_gdd",
+    "recent_rain_vs_normal",  # ADDED
 }
 
 REGIONAL_LEVEL_SLOTS = {
@@ -44,9 +48,16 @@ class FarmProfileStore:
     Swap the backing queries for PostgreSQL in production without changing callers.
     """
 
-    def __init__(self, db_path: str | Path = "farm_profiles.db") -> None:
+    def __init__(
+        self,
+        db_path: str | Path = "farm_profiles.db",
+        keep_turns_per_field: int = 50,  # ADDED: older turns are deleted (only the last 10 are read)
+        keep_web_hours: float = 24,  # ADDED: stored web results are only reused for 24 h
+    ) -> None:
         self.db_path = str(db_path)
         self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self.keep_turns_per_field = keep_turns_per_field
+        self.keep_web_hours = keep_web_hours
         self._init_tables()
 
     def _init_tables(self) -> None:
@@ -100,6 +111,12 @@ class FarmProfileStore:
         cur.execute(
             "CREATE INDEX IF NOT EXISTS idx_turns_scope ON conversation_turns(farmer_id, field_id, id)"
         )
+        # ADDED (web search follow-ups): the web results a turn was answered with, so a
+        # follow-up answer on the same topic can use them again. Older databases get the
+        # column added here (existing rows keep NULL).
+        columns = {row[1] for row in cur.execute("PRAGMA table_info(conversation_turns)")}
+        if "web_json" not in columns:
+            cur.execute("ALTER TABLE conversation_turns ADD COLUMN web_json TEXT")
         self.conn.commit()
 
     def load_region(self, region_id: str) -> RegionalProfile:
@@ -245,22 +262,53 @@ class FarmProfileStore:
         mode: str,
         user_message: str,
         reply: str,
+        web_search: dict[str, Any] | None = None,  # ADDED: only stored if it found results
     ) -> None:
+        web_json = (
+            json.dumps(web_search, default=str)
+            if web_search and web_search.get("ok") and web_search.get("results")
+            else None
+        )
         self.conn.execute(
             """
             INSERT INTO conversation_turns
-                (farmer_id, field_id, created_at, decision_type, mode, user_message, reply)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                (farmer_id, field_id, created_at, decision_type, mode, user_message, reply, web_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (farmer_id, field_id, utc_now().isoformat(), decision_type, mode, user_message, reply),
+            (farmer_id, field_id, utc_now().isoformat(), decision_type, mode, user_message, reply,
+             web_json),
+        )
+        self.prune_turns(farmer_id, field_id)
+        self.conn.commit()
+
+    def prune_turns(self, farmer_id: str, field_id: str) -> None:
+        """ADDED: keep the database small. Clears stored web results older than
+        keep_web_hours (they are never reused after that; the turn itself is kept) and
+        deletes this field's turns beyond the newest keep_turns_per_field. Profiles (the
+        saved facts) are not touched."""
+        cutoff = (utc_now() - timedelta(hours=self.keep_web_hours)).isoformat()
+        self.conn.execute(
+            "UPDATE conversation_turns SET web_json = NULL WHERE web_json IS NOT NULL AND created_at < ?",
+            (cutoff,),
+        )
+        self.conn.execute(
+            """
+            DELETE FROM conversation_turns
+            WHERE farmer_id = ? AND field_id = ? AND id NOT IN (
+                SELECT id FROM conversation_turns WHERE farmer_id = ? AND field_id = ?
+                ORDER BY id DESC LIMIT ?
+            )
+            """,
+            (farmer_id, field_id, farmer_id, field_id, self.keep_turns_per_field),
         )
         self.conn.commit()
 
-    def recent_turns(self, farmer_id: str, field_id: str, limit: int = 3) -> list[dict[str, str]]:
-        """Last `limit` turns for this farmer x field, oldest first."""
+    def recent_turns(self, farmer_id: str, field_id: str, limit: int = 3) -> list[dict[str, Any]]:
+        """Last `limit` turns for this farmer x field, oldest first.
+        CHANGED: each turn also has "web_search" (dict, or None if no search found results)."""
         rows = self.conn.execute(
             """
-            SELECT created_at, decision_type, mode, user_message, reply
+            SELECT created_at, decision_type, mode, user_message, reply, web_json
             FROM conversation_turns
             WHERE farmer_id = ? AND field_id = ?
             ORDER BY id DESC LIMIT ?
@@ -268,7 +316,15 @@ class FarmProfileStore:
             (farmer_id, field_id, limit),
         ).fetchall()
         keys = ("created_at", "decision_type", "mode", "user_message", "reply")
-        return [dict(zip(keys, row)) for row in reversed(rows)]
+        turns = []
+        for row in reversed(rows):
+            turn: dict[str, Any] = dict(zip(keys, row[:5]))
+            try:
+                turn["web_search"] = json.loads(row[5]) if row[5] else None
+            except ValueError:
+                turn["web_search"] = None
+            turns.append(turn)
+        return turns
 
     def close(self) -> None:
         self.conn.close()

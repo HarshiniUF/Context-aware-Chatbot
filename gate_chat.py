@@ -13,7 +13,8 @@ Every farmer message goes through GateOrchestrator.handle_turn()
 
 Real tools: SoilAdapter (soil_tool.py), WeatherAdapter (weather_forecast_tool.py,
 seasonal_forecast_tool.py, historical_weather_tool.py), NaviGatorLLM (wsp_config.get_llm)
-with the farmer-facing ANSWER_FORMAT from tool_agent.py.
+with the farmer-facing ANSWER_FORMAT from tool_agent.py,
+and WebSearchAdapter (web_search_tool.py) for prices, schemes, outbreaks and news.
 
 Profiles and conversation are kept in a local SQLite file (default farm_profiles.db,
 gitignored: it holds farmer data). Each farmer's fields are separate; an extension
@@ -48,7 +49,9 @@ KIT_DIR = os.path.join(PROJECT_DIR, "contextual_gate_kit")
 if KIT_DIR not in sys.path:
     sys.path.insert(0, KIT_DIR)
 
-from gate.adapters import NaviGatorLLM, SoilAdapter, WeatherAdapter  # noqa: E402
+from gate.adapters import (  # noqa: E402
+    NaviGatorLLM, PlaceChecker, SoilAdapter, WeatherAdapter, WebSearchAdapter,
+)
 from gate.orchestrator import GateOrchestrator, TurnResult  # noqa: E402
 from gate.store import FarmProfileStore  # noqa: E402
 
@@ -105,6 +108,8 @@ def build_engine(db_path: str) -> tuple[GateOrchestrator, FarmProfileStore]:
         soil_tool=SoilAdapter(),
         weather_tool=WeatherAdapter(),
         llm_client=NaviGatorLLM(extra_instructions=ANSWER_FORMAT + "\n\n" + GATE_CHAT_FORMAT),
+        web_tool=WebSearchAdapter(),  # web_search_tool.py; runs only when the question needs it
+        place_checker=PlaceChecker(),  # location_resolver.py; only when the farmer names a place
     )
     return engine, store
 
@@ -130,6 +135,7 @@ class GateChat:
         self.farmer_id: Optional[str] = None
         self.field_id: Optional[str] = None
         self.location: Optional[dict[str, Any]] = None
+        self.location_name: Optional[str] = None  # place name used in web search queries
         self.region_id: Optional[str] = None
 
     # -- setup -------------------------------------------------------------
@@ -178,13 +184,18 @@ class GateChat:
             if stored.farmer_id != farmer_id:  # cannot happen with prefixed ids; kept as a guard
                 self.print("That field belongs to another farmer.")
                 return False
-            self.location = {"name": f"saved field ({stored.lat:.3f}, {stored.lon:.3f})",
+            self.location = {"name": stored.location_name
+                             or f"saved field ({stored.lat:.3f}, {stored.lon:.3f})",
                              "latitude": stored.lat, "longitude": stored.lon}
+            self.location_name = stored.location_name  # None for fields saved before web search
             self.region_id = stored.region_id
             self.print(f"Welcome back. Using the saved location of field '{field}'.")
         else:
             self.location = self.choose_location(place)
             self.region_id = region_id_for(self.location)
+            # a typed 'lat, lon' has no place name ("Your farm coordinates" is not a place)
+            self.location_name = (None if self.location.get("match") == "coordinates"
+                                  else self.location["name"])
             self.print(f"New field '{field}' at {self.location['name']} "
                        f"({self.location['latitude']:.3f}, {self.location['longitude']:.3f}).")
         self.farmer_id, self.field_id = farmer_id, field_id
@@ -197,7 +208,7 @@ class GateChat:
         return self.open_field(farmer, field, place)
 
     # -- turns -------------------------------------------------------------
-    def ask(self, message: str) -> TurnResult:
+    def ask(self, message: str, check_place: bool = True) -> TurnResult:
         started = time.monotonic()
         result = self.engine.handle_turn(
             farmer_id=self.farmer_id,
@@ -206,10 +217,32 @@ class GateChat:
             lat=self.location["latitude"],
             lon=self.location["longitude"],
             user_message=message,
+            location_name=self.location_name,
+            check_place=check_place,
         )
         self.print(f"\n{result.reply}\n")
         if self.debug:
             self.print_debug(result, time.monotonic() - started)
+        if result.place_mismatch:
+            return self.handle_place_mismatch(message, result)
+        return result
+
+    def handle_place_mismatch(self, message: str, result: TurnResult) -> TurnResult:
+        """The farmer named another place than this field: open a field there and ask
+        again, answer for the saved field anyway, or skip."""
+        place = result.place_mismatch.get("mentioned")
+        if not self.interactive:
+            self.print(f'To ask about that farm, run again with --field <new name> --place "{place}".\n')
+            return result
+        choice = self._ask(f"Type n to open a new field at {place}, s to answer for the saved "
+                           "field anyway, or x to skip", "n").lower()
+        if choice.startswith("s"):
+            return self.ask(message, check_place=False)
+        if choice.startswith("n"):
+            default_name = slug(place.split(",")[0]) or "field2"
+            field = self._ask("Name for the new field", default_name)
+            if self.open_field(self.farmer_id, field, place):
+                return self.ask(message)
         return result
 
     def print_debug(self, result: TurnResult, seconds: float) -> None:
@@ -218,6 +251,26 @@ class GateChat:
         self.print(f"  [debug] missing={gd.missing_slots or '-'}")
         rules = [f"{d.pair} {d.rule_id} ({d.severity})" for d in result.boundary_directives]
         self.print(f"  [debug] rules={rules or '-'}")
+        pc = result.gate_state.place_check
+        if pc:
+            self.print(f"  [debug] place check: mentioned={pc.get('mentioned')!r} -> "
+                       f"{pc.get('resolved_name')} status={pc.get('status')} "
+                       f"distance={pc.get('distance_km')} km ({pc.get('reason')})")
+        if result.place_mismatch:
+            self.print("")
+            return
+        web = result.gate_state.web_search
+        earlier = result.earlier_web_results
+        if earlier:
+            self.print(f"  [debug] web reused {len(earlier.get('results', []))} earlier results "
+                       f"(searched {earlier.get('searched_at', '')[:16]})")
+        if web is None and not earlier:
+            self.print("  [debug] web=not needed")
+        if web is not None:
+            sources = sorted({r["source"] for r in web.get("results", []) if r.get("source")})
+            self.print(f"  [debug] web queries={web.get('queries')} recency={web.get('recency_days')}d "
+                       f"results={len(web.get('results', []))} error={web.get('error') or '-'}")
+            self.print(f"  [debug] web sources={sources or '-'}")
         llm = self.engine.llm_client
         for name in ("last_extraction_error", "last_advisory_error"):
             if getattr(llm, name, None):

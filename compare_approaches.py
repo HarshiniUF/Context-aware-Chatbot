@@ -191,6 +191,9 @@ class GateKitRunner:
         tools = (["soil"] * (self.engine.soil_tool.call_count - soil0)
                  + ["weather"] * (self.engine.weather_tool.call_count - wx0))
         known = result.gate_state.to_compact_context()["known"]
+        web = result.gate_state.web_search
+        if web is not None:
+            tools.append("web")
         return {
             "answer": result.reply,
             "tools": tools,
@@ -203,6 +206,11 @@ class GateKitRunner:
                 "rules": [f"{d.pair} {d.rule_id}" for d in result.boundary_directives],
                 "facts": {k: v["value"] for k, v in known.items()
                           if v["source"] in ("user_chat", "derived_gdd")},
+                "web_queries": (web or {}).get("queries") or [],
+                "web_sources": sorted({r["source"] for r in (web or {}).get("results", []) if r.get("source")}),
+                "web_error": (web or {}).get("error"),
+                "web_reused_earlier": bool(result.earlier_web_results),
+                "place_check": (result.gate_state.place_check or {}).get("status"),
                 "extraction_error": llm.last_extraction_error,
                 "advisory_error": llm.last_advisory_error,
             },
@@ -333,6 +341,11 @@ def write_report(records: list[dict], approaches: list[str], started: datetime, 
                 if a == "D" and d:
                     meta += [f"decision: {d.get('decision_type')}", f"mode: {d.get('mode')}",
                              "rules: " + (", ".join(d.get("rules") or []) or "none")]
+                    if d.get("web_queries"):
+                        meta.append("web: " + "; ".join(d["web_queries"])
+                                    + f" ({len(d.get('web_sources') or [])} sites)")
+                    if d.get("place_check") == "different":
+                        meta.append("⚠️ place check: different place, no advice given")
                     if d.get("facts"):
                         meta.append("facts: " + ", ".join(f"{k}={v}" for k, v in d["facts"].items()))
                     for e in ("extraction_error", "advisory_error"):

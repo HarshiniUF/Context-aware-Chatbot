@@ -56,10 +56,17 @@ GOVERNING_SLOTS: dict[DecisionType, list[str]] = {
         "equipment_access",
         "risk_posture",
     ],
+    # ADDED (web search): prices and schemes depend on the crop; the place is always known
+    # (the field's saved location), so the crop is the only required slot
+    "market_and_policy": [
+        "crop_species",
+    ],
 }
 
 # Practice-anchored, non-intrusive questions (never ask abstract demographic questions)
 ELICITATION_TEMPLATES: dict[str, str] = {
+    # ADDED (web search): needed by market_and_policy
+    "crop_species": "Which crop is this about (for example maize, beans, wheat or soybean)?",
     "crop_growth_stage": "Roughly what growth stage is the crop at right now (or what date did you plant)?",
     "production_regime": "Are you managing this field conventionally, organically, or under conservation/no-till practices?",
     "equipment_access": "What equipment can you use for this field (owned machinery, custom hire/coop, broadcast-only, or manual)?",

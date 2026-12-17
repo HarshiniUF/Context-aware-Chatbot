@@ -24,3 +24,13 @@ eGHR/
 # GATE chat farmer profiles and conversations (personal data, local only)
 farm_profiles.db
 *.db
+
+# Editor settings
+.vscode/
+
+# Generated DSSAT weather / soil output files
+/*.WTH
+/isdasoil_*.json
+
+# Test and comparison reports (generated, local only)
+test_results/
