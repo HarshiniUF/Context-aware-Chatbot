@@ -305,12 +305,15 @@ def get_seasonal_forecast(latitude: float, longitude: float, months_ahead: int =
         "location": {"requested_latitude": latitude, "requested_longitude": longitude,
                      "grid_latitude": grid_lat, "grid_longitude": grid_lon},
         "forecast_start_month": f"{start[0]}-{start[1]:02d}",
+        "covers_months": f"{months[0]['month']} to {months[-1]['month']}",
         "months": months,
         "season_total": {"months": [x["month"] for x in rainy], "forecast_mm": round(total_fc, 1),
                          "normal_mm": round(total_nm, 1), "percent_of_normal": total_pct,
                          "category": total_cat},
         "warnings": notes + ([f"Only {len(months)} month(s) available from this forecast (requested {months_ahead})."]
-                             if len(months) < months_ahead else []),
+                             if len(months) < months_ahead else [])
+                    + [f"This outlook covers {months[0]['month_name']} to {months[-1]['month_name']} only. "
+                       f"It says nothing about later months: do not use it to predict them."],
         "metadata": {
             "provider": "ECMWF SEAS5 via Copernicus Climate Data Store",
             "system": SYSTEM,

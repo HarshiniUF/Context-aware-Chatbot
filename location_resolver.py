@@ -322,6 +322,23 @@ def resolve_location(place: Optional[str] = None,
         return _empty_result(query, f"Geocoding service error: {e}")
 
     if not exact:
+        # "Warangal (Enumamula), India" → retry as "Warangal, India", then "Enumamula, India"
+        if "(" in query:
+            outer = re.sub(r"\s*\([^)]*\)", "", query)
+            inner = [f"{i.strip()}, {', '.join(qualifiers)}" if qualifiers else i.strip()
+                     for i in re.findall(r"\(([^)]*)\)", name) if i.strip()]
+            for alt in [outer] + inner:
+                if alt.strip() and alt != query:
+                    result = resolve_location(alt)
+                    if result["found"]:
+                        return {**result, "query": query}
+        # "Enumamula, Warangal, India": a small locality GeoNames doesn't know → try the next larger
+        # place the user named ("Warangal, India"), marked approximate so the farmer confirms it
+        if len(qualifiers) >= 2:
+            result = resolve_location(", ".join(qualifiers))
+            if result["found"]:
+                return {**result, "query": query, "match": "approximate",
+                        "note": f"'{name}' was not found; using the larger area '{result['name']}'."}
         return _empty_result(query, f"No place named '{query}' was found.")
 
     # "Kaolack Region" / "Trans Nzoia County" → prefer administrative areas over same-named towns
