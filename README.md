@@ -7,6 +7,41 @@ specific recommendations, not a data report.
 
 ---
 
+## Quick Start
+
+Requires Python 3.10+.
+
+**1. Clone and install**
+```bash
+git clone https://github.com/HarshiniUF/Context-aware-Chatbot.git
+cd Context-aware-Chatbot
+python -m venv venv && source venv/bin/activate    # Windows: venv\Scripts\activate
+pip install -r requirements.txt
+```
+
+**2. Add the `.env` file**
+
+Place the `.env` file (API keys, shared separately — never committed) in the main project
+folder, next to `README.md`:
+```
+Context-aware-Chatbot/
+├── .env          ← here
+├── README.md
+├── gate_chat.py
+└── ...
+```
+The keys it must contain are listed in section 6.
+
+**3. Run**
+```bash
+python gate_chat.py        # Contextual GATE chatbot
+python tool_agent.py       # tool-calling agent
+```
+
+Soil data outside Africa needs the local eGHR files (~4 GB, not in the repo; see section 6).
+
+---
+
 ## 1. Chatbots in This Repo
 
 | Chatbot | Script | Approach |
